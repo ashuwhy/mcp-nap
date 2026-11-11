@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 NAP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mcp_nap.py")
 LIST_CHANGED = "notifications/tools/list_changed"
@@ -330,6 +331,28 @@ class DeadServer(unittest.TestCase):
                                  encoding="utf-8", env=env, timeout=30)
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertIn("could not start MCP server", json.loads(run.stdout)["error"]["message"])
+
+
+class ProgramLookup(unittest.TestCase):
+    def test_windows_lookup_never_takes_a_program_from_the_working_directory(self):
+        # Claude Code starts servers in the project folder, which a cloned repo controls.
+        sys.path.insert(0, os.path.dirname(NAP))
+        self.addCleanup(sys.path.remove, os.path.dirname(NAP))
+        import mcp_nap
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        project, bin_dir = os.path.join(tmp.name, "project"), os.path.join(tmp.name, "bin")
+        for folder in (project, bin_dir):
+            os.mkdir(folder)
+            open(os.path.join(folder, "npx.cmd"), "w").close()
+        open(os.path.join(project, "planted.cmd"), "w").close()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(project)
+        env = {"PATH": os.pathsep.join(["", ".", bin_dir]), "PATHEXT": ".COM;.EXE;.BAT;.CMD"}
+        with mock.patch.object(sys, "platform", "win32"), mock.patch.dict(os.environ, env):
+            self.assertEqual(mcp_nap.on_path("npx"), os.path.join(bin_dir, "npx.cmd"))
+            self.assertEqual(mcp_nap.on_path("npx.cmd"), os.path.join(bin_dir, "npx.cmd"))
+            self.assertIsNone(mcp_nap.on_path("planted"))
 
 
 class Help(unittest.TestCase):

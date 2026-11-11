@@ -55,7 +55,7 @@ class Lazy:
         self.cache_path = os.path.join(CACHE_DIR, name + ".json")
         self.cmd = cmd
         # Popen on Windows finds npx.exe but not npx.cmd.
-        self.argv = [shutil.which(cmd[0]) or cmd[0]] + cmd[1:]
+        self.argv = [on_path(cmd[0]) or cmd[0]] + cmd[1:]
         self.idle = idle
         self.reauth = reauth
         self.login = None
@@ -317,6 +317,23 @@ class Lazy:
             kill(self.login)
 
 
+def on_path(name):
+    if sys.platform != "win32" or os.path.dirname(name):
+        return shutil.which(name)
+    # shutil.which on Windows looks in the working directory first, and Claude Code
+    # starts servers in the project folder, where a cloned repo could plant npx.cmd.
+    pathext = os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").lower().split(";")
+    exts = [""] if os.path.splitext(name)[1].lower() in pathext else pathext
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        if folder in ("", "."):
+            continue
+        for ext in exts:
+            candidate = os.path.join(folder, name + ext)
+            if os.path.isfile(candidate):
+                return candidate
+    return None
+
+
 def kill(proc):
     if sys.platform != "win32":
         proc.kill()
@@ -361,12 +378,12 @@ def own_command():
         return [sys.executable, script]
     # A script inside uv's cache is gone after the next `uv cache clean`; go through uvx.
     if os.sep + "uv" + os.sep in script and "archive-v" in script:
-        return [shutil.which("uvx") or "uvx", "mcp-nap"]
+        return [on_path("uvx") or "uvx", "mcp-nap"]
     return [script]
 
 
 def claude_mcp(*args):
-    claude = shutil.which("claude")
+    claude = on_path("claude")
     if not claude:
         sys.exit("mcp-nap: no `claude` on PATH; it edits the config so live sessions don't clobber it")
     done = subprocess.run([claude, "mcp", args[0], "-s", "user", *args[1:]],
