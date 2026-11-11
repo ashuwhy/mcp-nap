@@ -23,6 +23,11 @@ path = "mcp_nap.py"
 [tool.hatch.build.targets.wheel]
 only-include = ["mcp_nap.py"]
 
+# An allowlist: hatchling reads the repo's .gitignore but not the global one, so
+# untracked local folders would otherwise ship in the sdist.
+[tool.hatch.build.targets.sdist]
+only-include = ["mcp_nap.py", "test_mcp_nap.py", "bench/measure.py", "README.md", "LICENSE"]
+
 [build-system]
 requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"

@@ -20,9 +20,11 @@ That works, but uvx stays running as the parent of every wrapped server, so each
 
 Measured on my laptop with four npx servers (mui, shadcn, playwright, chrome-devtools) per session. A session here is what Claude Code does at startup: spawn every server, initialize, list tools, then sit idle.
 
+```
 machine: Darwin arm64, 16 GB RAM, 6026 MB free at start, Python 3.15.2, node v22.16.0
 uv 0.10.2, uv tool install picked Python 3.13.5
 env: npm_config_prefer_offline=true npm_config_update_notifier=false CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS=1 CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS=1
+```
 
 Resident memory, 4 servers per session, wrapper cache warm:
 
@@ -77,6 +79,17 @@ mcp-nap unwrap playwright && mcp-nap wrap playwright --idle 0
 
 `--idle N` sets any other timeout in seconds.
 
+## Servers whose login expires
+
+Some servers keep an OAuth token that dies on a schedule, and every call then fails with `invalid_grant` until you run the server's own login command. `--reauth ARG` does that for you: on such a failure it runs `<command> ARG`, opens the first https URL it prints, and restarts the server once the login exits cleanly. `wrap` doesn't set it, so add it by hand:
+
+```json
+"google-docs": {
+  "command": "mcp-nap",
+  "args": ["google-docs", "--reauth", "auth", "--", "google-docs-mcp"]
+}
+```
+
 ## Other clients
 
 `wrap` only edits Claude Code's config. mcp-nap is a plain stdio server, so any client that runs stdio servers can use it. Put it in front of the server's command:
@@ -104,8 +117,9 @@ They are left alone. mcp-nap edits the config through `claude mcp remove` and `c
 
 ## Limits
 
-- macOS and Linux. Only run on macOS so far.
+- macOS and Linux. The tables above are from macOS. On Linux (a Debian container, node 22, Python 3.11) the tests pass and one `bench/measure.py --sessions 1 --reps 1` run gave 841 MB bare against 42 MB with `uv tool install`.
 - Stdio servers only.
 - `wrap` needs the `claude` CLI on PATH.
+- `wrap` and `unwrap` pass each server's entry, env values included, to `claude mcp add-json` as a command-line argument. For about a second per server, another user on the same machine can read it in `ps`.
 
 MIT licence.
