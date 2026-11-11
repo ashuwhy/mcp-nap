@@ -43,7 +43,7 @@ TOOLS_ID = "mcp-nap-tools"
 LISTS = {"resources/list": "resources", "resources/templates/list": "resources",
          "prompts/list": "prompts"}
 INTERNAL_IDS = (INIT_ID, TOOLS_ID) + tuple("mcp-nap-" + method for method in LISTS)
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 
 LOGIN_URL = re.compile(r"https://\S+")
 LOGIN_NOTE = ("mcp-nap: the OAuth login expired, so the sign-in page is now open in the "
