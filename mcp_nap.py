@@ -5,7 +5,8 @@
 
 Claude Code starts every configured stdio server with each session, so three open
 sessions meant three copies of a 250 MB node server nobody was calling. This answers
-initialize and tools/list from a cache written the last time the real server ran,
+initialize, tools/list and the resource and prompt lists from a cache written the last
+time the real server ran,
 starts the server on the first other request, and stops it after --idle seconds
 (default 600) with nothing in flight; --idle 0 never stops it. The first run has no cache, so it starts the
 server once to fill it.
@@ -13,8 +14,8 @@ server once to fill it.
 The cache belongs to one command, and a file that command names (the server's entry
 script) being newer means a rebuild or upgrade, so either change starts the server
 at initialize to refill it. A change no named file shows still turns up when the
-server next starts: the new tool list replaces the cache and the client is sent
-tools/list_changed to refetch it.
+server next starts: the new lists replace the cache and the client is sent
+list_changed for each one that differs.
 
 With --reauth, a failed tool call whose reply says invalid_grant runs `<command> ARG`
 (the server's own login, e.g. `google-docs-mcp auth`), opens the first https URL it
@@ -38,6 +39,10 @@ CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser(
                          "mcp-nap")
 INIT_ID = "mcp-nap-init"
 TOOLS_ID = "mcp-nap-tools"
+# Claude Code asks for these right after tools/list when the server declares the capability.
+LISTS = {"resources/list": "resources", "resources/templates/list": "resources",
+         "prompts/list": "prompts"}
+INTERNAL_IDS = (INIT_ID, TOOLS_ID) + tuple("mcp-nap-" + method for method in LISTS)
 __version__ = "0.1.0"
 
 LOGIN_URL = re.compile(r"https://\S+")
@@ -67,9 +72,10 @@ class Lazy:
             written = os.path.getmtime(self.cache_path)
         except (OSError, ValueError):
             self.cache = None
-        # A cache from another command lists another server's tools, and one older than
-        # a file the command runs predates the last build or upgrade.
-        if self.cache and (self.cache.get("command") != cmd or any(
+        # A cache from another command lists another server's tools, one older than a
+        # file the command runs predates the last build or upgrade, and one from 0.1.0
+        # has no resource or prompt lists.
+        if self.cache and (self.cache.get("command") != cmd or "lists" not in self.cache or any(
                 os.path.isfile(arg) and os.path.getmtime(arg) > written for arg in cmd)):
             self.cache = None
 
@@ -111,16 +117,31 @@ class Lazy:
         self.send_child({"jsonrpc": "2.0", "method": "notifications/initialized"})
         self.send_child({"jsonrpc": "2.0", "id": TOOLS_ID, "method": "tools/list", "params": {}})
         tools = self.await_internal(TOOLS_ID)
+        declared = init.get("result", {}).get("capabilities", {})
+        lists = {}
+        for method, capability in LISTS.items():
+            if capability in declared:
+                self.send_child({"jsonrpc": "2.0", "id": "mcp-nap-" + method,
+                                 "method": method, "params": {}})
+                reply = self.await_internal("mcp-nap-" + method)
+                lists[method] = {k: reply[k] for k in ("result", "error") if k in reply}
         if "result" in init and "result" in tools:
             served = self.cache
-            self.cache = {"command": self.cmd, "initialize": init["result"], "tools": tools["result"]}
+            self.cache = {"command": self.cmd, "initialize": init["result"], "tools": tools["result"],
+                          "lists": lists}
             os.makedirs(CACHE_DIR, exist_ok=True)
             tmp = self.cache_path + ".tmp"
             with open(tmp, "w") as f:
                 json.dump(self.cache, f)
             os.replace(tmp, self.cache_path)
-            if served and served["tools"] != self.cache["tools"]:
+            if not served:
+                return
+            if served["tools"] != self.cache["tools"]:
                 self.send_client({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+            for capability in sorted({LISTS[m] for m in LISTS
+                                      if served["lists"].get(m) != lists.get(m)}):
+                self.send_client({"jsonrpc": "2.0",
+                                  "method": "notifications/%s/list_changed" % capability})
 
     def pump_child(self, child):
         for line in child.stdout:
@@ -128,7 +149,7 @@ class Lazy:
                 msg = json.loads(line)
             except ValueError:
                 continue
-            if msg.get("id") in (INIT_ID, TOOLS_ID):
+            if msg.get("id") in INTERNAL_IDS:
                 self.internal.put(msg)
                 continue
             if "method" not in msg:
@@ -235,12 +256,20 @@ class Lazy:
                 self.start_child()
             init = self.cache["initialize"]
             # Claude Code only listens for list_changed from servers that declare it.
-            init.setdefault("capabilities", {}).setdefault("tools", {})["listChanged"] = True
+            caps = init.setdefault("capabilities", {})
+            caps.setdefault("tools", {})["listChanged"] = True
+            for capability in ("resources", "prompts"):
+                if capability in caps:
+                    caps[capability]["listChanged"] = True
             self.send_client({"jsonrpc": "2.0", "id": msg["id"], "result": init})
         elif method == "notifications/initialized":
             pass
         elif method == "tools/list" and self.cache is not None:
             self.send_client({"jsonrpc": "2.0", "id": msg["id"], "result": self.cache["tools"]})
+        elif (method in LISTS and self.cache is not None and method in self.cache["lists"]
+              and "cursor" not in (msg.get("params") or {})):
+            # A cursor asks for a later page, which only the server has.
+            self.send_client({"jsonrpc": "2.0", "id": msg["id"], **self.cache["lists"][method]})
         elif method == "ping":
             self.send_client({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
         elif method and method.startswith("notifications/") and self.child is None:
@@ -281,7 +310,9 @@ class Lazy:
 
 USAGE = """usage: mcp-nap wrap [NAME...] [--idle SECONDS]
        mcp-nap unwrap [NAME...]
-       mcp-nap <name> [--idle SECONDS] [--reauth ARG] -- <command> [args...]"""
+       mcp-nap <name> [--idle SECONDS] [--reauth ARG] -- <command> [args...]
+
+--idle defaults to 600 seconds; 0 never stops the server."""
 
 
 def config_path():
@@ -431,6 +462,9 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["--version"]:
         print("mcp-nap", __version__)
+        return
+    if argv[:1] in (["--help"], ["-h"]):
+        print(USAGE)
         return
     if argv[:1] in (["wrap"], ["unwrap"]) and "--" not in argv:
         rewrite(argv[0], argv[1:])

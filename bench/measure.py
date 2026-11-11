@@ -4,7 +4,8 @@
     python3 bench/measure.py [--sessions 1,3,5] [--reps 3] [--skip-uv]
 
 A session here is what Claude Code does at startup: spawn every configured stdio
-server, send initialize, notifications/initialized and tools/list, then sit idle.
+server, send initialize, notifications/initialized and tools/list, then resources/list
+and prompts/list to a server that declares them, then sit idle.
 Each mode runs the same four npx servers, pinned so no run waits on the registry:
 
     bare     npx -y <server>
@@ -97,12 +98,17 @@ class Conn:
                 return msg
 
     def open_session(self):
-        """Seconds from spawn to the tool list, as Claude Code waits for it."""
-        self.request("initialize", INIT_PARAMS)
+        """Seconds from spawn to the last list, as Claude Code waits for them."""
+        init = self.request("initialize", INIT_PARAMS)
         self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
         tools = self.request("tools/list", {})
         if "result" not in tools:
             raise RuntimeError("tools/list failed: %s" % tools.get("error"))
+        # Claude Code asks for these too, so a wrapper that forwards them pays for it here.
+        declared = init.get("result", {}).get("capabilities", {})
+        for capability in ("resources", "prompts"):
+            if capability in declared:
+                self.request(capability + "/list", {})
         return time.monotonic() - self.started
 
     def call(self, tool, args):

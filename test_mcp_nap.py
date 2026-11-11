@@ -19,11 +19,13 @@ NAP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mcp_nap.py")
 LIST_CHANGED = "notifications/tools/list_changed"
 
 # The tool list is read from argv[1] at startup, so rewriting that file between
-# sessions is a rebuild that keeps the command identical. Each start appends a line to
+# sessions is a rebuild that keeps the command identical. argv[2], when given, holds
+# resources and prompts, and the server then declares both. Each start appends a line to
 # starts.log beside it; that file is not in the command, so it never expires the cache.
 STAND_IN = r"""
 import json, os, sys
 tools = json.load(open(sys.argv[1]))
+lists = json.load(open(sys.argv[2])) if len(sys.argv) > 2 else None
 with open(os.path.join(os.path.dirname(sys.argv[1]), "starts.log"), "a") as log:
     log.write("start\n")
 for line in sys.stdin:
@@ -31,10 +33,17 @@ for line in sys.stdin:
     if "id" not in msg:
         continue
     if msg["method"] == "initialize":
-        result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+        caps = {"tools": {}, "resources": {}, "prompts": {}} if lists else {"tools": {}}
+        result = {"protocolVersion": "2025-06-18", "capabilities": caps,
                   "serverInfo": {"name": "stand-in", "version": "0"}}
     elif msg["method"] == "tools/list":
         result = {"tools": tools}
+    elif msg["method"] == "resources/list":
+        result = {"resources": lists["resources"]}
+    elif msg["method"] == "resources/templates/list":
+        result = {"resourceTemplates": []}
+    elif msg["method"] == "prompts/list":
+        result = {"prompts": lists["prompts"]}
     else:
         result = {"content": [{"type": "text", "text": "called"}]}
     print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
@@ -54,6 +63,11 @@ DRAFT_V2 = [{
         "attachments": {"type": "array", "items": {"type": "string"}}},
         "required": ["to"]},
 }]
+DOCS_V1 = {"resources": [{"uri": "file:///readme.md", "name": "readme"}],
+           "prompts": [{"name": "review"}]}
+DOCS_V2 = {"resources": [{"uri": "file:///readme.md", "name": "readme"},
+                         {"uri": "file:///changelog.md", "name": "changelog"}],
+           "prompts": [{"name": "review"}]}
 
 
 class Session:
@@ -127,6 +141,7 @@ class CachedToolList(unittest.TestCase):
         with open(server, "w") as f:
             f.write(STAND_IN)
         self.tools_file = os.path.join(self.home, "tools.json")
+        self.lists_file = os.path.join(self.home, "lists.json")
         self.cmd = [sys.executable, server, self.tools_file]
 
     def ship(self, tools, path=None, mtime=None):
@@ -147,6 +162,16 @@ class CachedToolList(unittest.TestCase):
         session.call("createDraft")
         session.close()
         return session
+
+    def first_run_with_lists(self):
+        self.cmd.append(self.lists_file)
+        self.ship(DRAFT_V1)
+        self.ship(DOCS_V1, self.lists_file)
+        return self.first_run()
+
+    def starts(self):
+        with open(os.path.join(self.home, "starts.log")) as log:
+            return len(log.readlines())
 
     def test_initialize_declares_list_changed_when_cached_server_did_not(self):
         self.ship(DRAFT_V1)
@@ -199,6 +224,53 @@ class CachedToolList(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(xdg, "mcp-nap", "stand-in.json")))
         self.assertFalse(os.path.exists(os.path.join(self.home, ".cache")))
 
+    def test_resource_and_prompt_lists_come_from_the_cache(self):
+        self.first_run_with_lists()
+        session = self.open()
+        session.tool_schema("createDraft")
+        self.assertEqual(session.request("resources/list"), {"resources": DOCS_V1["resources"]})
+        self.assertEqual(session.request("resources/templates/list"), {"resourceTemplates": []})
+        self.assertEqual(session.request("prompts/list"), {"prompts": DOCS_V1["prompts"]})
+        self.assertEqual(self.starts(), 1)
+        caps = session.initialized["capabilities"]
+        self.assertIs(caps["resources"].get("listChanged"), True)
+        self.assertIs(caps["prompts"].get("listChanged"), True)
+
+    def test_cache_from_before_resource_lists_is_refilled(self):
+        self.first_run_with_lists()
+        path = os.path.join(self.home, ".cache", "mcp-nap", "stand-in.json")
+        with open(path) as f:
+            cache = json.load(f)
+        # The shape 0.1.0 wrote: no resource or prompt lists.
+        with open(path, "w") as f:
+            json.dump({k: cache[k] for k in ("command", "initialize", "tools")}, f)
+        session = self.open()
+        self.assertEqual(session.request("resources/list"), {"resources": DOCS_V1["resources"]})
+        self.assertEqual(session.request("prompts/list"), {"prompts": DOCS_V1["prompts"]})
+        session.close()
+        session = self.open()
+        session.request("resources/list")
+        session.request("prompts/list")
+        self.assertEqual(self.starts(), 2)
+
+    def test_rebuilt_server_tells_client_to_refetch_resources(self):
+        self.first_run_with_lists()
+        self.ship(DOCS_V2, self.lists_file, mtime=time.time() - 3600)
+        session = self.open()
+        self.assertEqual(session.request("resources/list"), {"resources": DOCS_V1["resources"]})
+        session.call("createDraft")
+        notes = [m.get("method") for m in session.notes]
+        self.assertEqual(notes.count("notifications/resources/list_changed"), 1)
+        self.assertEqual(notes.count("notifications/prompts/list_changed"), 0)
+        self.assertEqual(notes.count(LIST_CHANGED), 0)
+        self.assertEqual(session.request("resources/list"), {"resources": DOCS_V2["resources"]})
+
+    def test_later_page_of_resources_goes_to_the_server(self):
+        self.first_run_with_lists()
+        session = self.open()
+        session.request("resources/list", {"cursor": "page-2"})
+        self.assertEqual(self.starts(), 2)
+
 
 class IdleStop(unittest.TestCase):
     def setUp(self):
@@ -229,6 +301,17 @@ class IdleStop(unittest.TestCase):
 
     def test_idle_zero_never_stops_the_server(self):
         self.assertEqual(self.starts_after_two_calls_apart("0"), 1)
+
+
+class Help(unittest.TestCase):
+    def test_help_prints_usage_and_the_idle_default(self):
+        for flag in ("--help", "-h"):
+            with self.subTest(flag=flag):
+                run = subprocess.run([sys.executable, NAP, flag], capture_output=True,
+                                     text=True, timeout=30)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertIn("mcp-nap wrap", run.stdout)
+                self.assertIn("600", run.stdout)
 
 
 # Writes ~/.claude.json the way Claude Code 2.1.322 does: remove then add-json moves the
