@@ -322,7 +322,7 @@ def on_path(name):
         return shutil.which(name)
     # shutil.which on Windows looks in the working directory first, and Claude Code
     # starts servers in the project folder, where a cloned repo could plant npx.cmd.
-    pathext = os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").lower().split(";")
+    pathext = [e for e in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").lower().split(";") if e]
     exts = [""] if os.path.splitext(name)[1].lower() in pathext else pathext
     for folder in os.environ.get("PATH", "").split(os.pathsep):
         if folder in ("", "."):

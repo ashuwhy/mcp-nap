@@ -345,14 +345,19 @@ class ProgramLookup(unittest.TestCase):
         for folder in (project, bin_dir):
             os.mkdir(folder)
             open(os.path.join(folder, "npx.cmd"), "w").close()
+        # Node ships a bash script named plain npx next to npx.cmd; CreateProcess can't run it.
+        open(os.path.join(bin_dir, "npx"), "w").close()
         open(os.path.join(project, "planted.cmd"), "w").close()
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(project)
-        env = {"PATH": os.pathsep.join(["", ".", bin_dir]), "PATHEXT": ".COM;.EXE;.BAT;.CMD"}
-        with mock.patch.object(sys, "platform", "win32"), mock.patch.dict(os.environ, env):
-            self.assertEqual(mcp_nap.on_path("npx"), os.path.join(bin_dir, "npx.cmd"))
-            self.assertEqual(mcp_nap.on_path("npx.cmd"), os.path.join(bin_dir, "npx.cmd"))
-            self.assertIsNone(mcp_nap.on_path("planted"))
+        # A trailing ";" in PATHEXT is common after installers append to it.
+        for pathext in (".COM;.EXE;.BAT;.CMD", ".COM;.EXE;.BAT;.CMD;"):
+            env = {"PATH": os.pathsep.join(["", ".", bin_dir]), "PATHEXT": pathext}
+            with self.subTest(pathext=pathext), mock.patch.object(sys, "platform", "win32"), \
+                    mock.patch.dict(os.environ, env):
+                self.assertEqual(mcp_nap.on_path("npx"), os.path.join(bin_dir, "npx.cmd"))
+                self.assertEqual(mcp_nap.on_path("npx.cmd"), os.path.join(bin_dir, "npx.cmd"))
+                self.assertIsNone(mcp_nap.on_path("planted"))
 
 
 class Help(unittest.TestCase):
