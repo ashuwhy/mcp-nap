@@ -34,7 +34,8 @@ import sys
 import threading
 import time
 
-CACHE_DIR = os.path.expanduser("~/.cache/mcp-nap")
+CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
+                         "mcp-nap")
 INIT_ID = "mcp-nap-init"
 TOOLS_ID = "mcp-nap-tools"
 __version__ = "0.1.0"

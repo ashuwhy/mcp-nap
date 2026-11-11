@@ -2,7 +2,7 @@
 
     python3 -m unittest
 
-Each test gets its own HOME, so the real ~/.cache/mcp-nap is never touched.
+Each test gets its own HOME and no XDG_CACHE_HOME, so the real cache is never touched.
 """
 
 import json
@@ -59,11 +59,14 @@ DRAFT_V2 = [{
 class Session:
     """One client connection to mcp-nap; messages that are not the awaited reply pile up in notes."""
 
-    def __init__(self, home, cmd, opts=()):
+    def __init__(self, home, cmd, opts=(), xdg_cache=None):
+        env = {k: v for k, v in os.environ.items() if k != "XDG_CACHE_HOME"}
+        env["HOME"] = home
+        if xdg_cache:
+            env["XDG_CACHE_HOME"] = xdg_cache
         self.proc = subprocess.Popen([sys.executable, NAP, "stand-in", *opts, "--"] + cmd,
                                      stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, text=True,
-                                     env={**os.environ, "HOME": home})
+                                     stdout=subprocess.PIPE, text=True, env=env)
         self.inbox = queue.Queue()
         self.notes = []
         self.last_id = 0
@@ -186,6 +189,15 @@ class CachedToolList(unittest.TestCase):
         self.ship(DRAFT_V2, other_tools, mtime=time.time() - 3600)
         session = self.open([self.cmd[0], self.cmd[1], other_tools])
         self.assertIn("attachments", session.tool_schema("createDraft")["properties"])
+
+    def test_cache_goes_under_xdg_cache_home_when_it_is_set(self):
+        self.ship(DRAFT_V1)
+        xdg = os.path.join(self.home, "xdg")
+        session = Session(self.home, self.cmd, xdg_cache=xdg)
+        self.addCleanup(session.close)
+        session.close()
+        self.assertTrue(os.path.isfile(os.path.join(xdg, "mcp-nap", "stand-in.json")))
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".cache")))
 
 
 class IdleStop(unittest.TestCase):
