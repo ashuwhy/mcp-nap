@@ -22,8 +22,11 @@ LIST_CHANGED = "notifications/tools/list_changed"
 # sessions is a rebuild that keeps the command identical. argv[2], when given, holds
 # resources and prompts, and the server then declares both. Each start appends a line to
 # starts.log beside it; that file is not in the command, so it never expires the cache.
+# Like a node server it speaks raw UTF-8 whatever the locale.
 STAND_IN = r"""
 import json, os, sys
+sys.stdin.reconfigure(encoding="utf-8")
+sys.stdout.reconfigure(encoding="utf-8")
 tools = json.load(open(sys.argv[1]))
 lists = json.load(open(sys.argv[2])) if len(sys.argv) > 2 else None
 with open(os.path.join(os.path.dirname(sys.argv[1]), "starts.log"), "a") as log:
@@ -45,8 +48,9 @@ for line in sys.stdin:
     elif msg["method"] == "prompts/list":
         result = {"prompts": lists["prompts"]}
     else:
-        result = {"content": [{"type": "text", "text": "called"}]}
-    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+        result = {"content": [{"type": "text", "text": "called " + msg["params"]["arguments"]["to"]}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}, ensure_ascii=False),
+          flush=True)
 """
 
 DRAFT_V1 = [{
@@ -76,11 +80,13 @@ class Session:
     def __init__(self, home, cmd, opts=(), xdg_cache=None):
         env = {k: v for k, v in os.environ.items() if k != "XDG_CACHE_HOME"}
         env["HOME"] = home
+        # expanduser reads USERPROFILE on Windows.
+        env["USERPROFILE"] = home
         if xdg_cache:
             env["XDG_CACHE_HOME"] = xdg_cache
         self.proc = subprocess.Popen([sys.executable, NAP, "stand-in", *opts, "--"] + cmd,
                                      stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, text=True, env=env)
+                                     stdout=subprocess.PIPE, encoding="utf-8", env=env)
         self.inbox = queue.Queue()
         self.notes = []
         self.last_id = 0
@@ -96,7 +102,7 @@ class Session:
             self.inbox.put(json.loads(line))
 
     def send(self, msg):
-        self.proc.stdin.write(json.dumps(msg) + "\n")
+        self.proc.stdin.write(json.dumps(msg, ensure_ascii=False) + "\n")
         self.proc.stdin.flush()
 
     def request(self, method, params=None):
@@ -112,10 +118,11 @@ class Session:
         tools = self.request("tools/list")["tools"]
         return next(t["inputSchema"] for t in tools if t["name"] == name)
 
-    def call(self, name):
-        self.request("tools/call", {"name": name, "arguments": {"to": "a@example.com"}})
+    def call(self, name, to="a@example.com"):
+        reply = self.request("tools/call", {"name": name, "arguments": {"to": to}})
         # Anything mcp-nap sends while handling the call lands before this reply.
         self.request("ping")
+        return reply
 
     def list_changed_count(self):
         return sum(1 for m in self.notes if m.get("method") == LIST_CHANGED)
@@ -265,6 +272,13 @@ class CachedToolList(unittest.TestCase):
         self.assertEqual(notes.count(LIST_CHANGED), 0)
         self.assertEqual(session.request("resources/list"), {"resources": DOCS_V2["resources"]})
 
+    def test_non_ascii_crosses_both_pipes_intact(self):
+        # Clients and servers send raw UTF-8; Windows pipes default to cp1252.
+        self.ship(DRAFT_V1)
+        session = self.open()
+        reply = session.call("createDraft", to="zoë@example.com ✓")
+        self.assertEqual(reply["content"][0]["text"], "called zoë@example.com ✓")
+
     def test_later_page_of_resources_goes_to_the_server(self):
         self.first_run_with_lists()
         session = self.open()
@@ -303,6 +317,21 @@ class IdleStop(unittest.TestCase):
         self.assertEqual(self.starts_after_two_calls_apart("0"), 1)
 
 
+class DeadServer(unittest.TestCase):
+    def test_server_that_exits_at_startup_gets_an_error_reply(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = {k: v for k, v in os.environ.items() if k != "XDG_CACHE_HOME"}
+        env["HOME"] = env["USERPROFILE"] = tmp.name
+        init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+        for attempt in range(5):
+            run = subprocess.run([sys.executable, NAP, "dead", "--", sys.executable, "-c", "pass"],
+                                 input=json.dumps(init) + "\n", capture_output=True,
+                                 encoding="utf-8", env=env, timeout=30)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("could not start MCP server", json.loads(run.stdout)["error"]["message"])
+
+
 class Help(unittest.TestCase):
     def test_help_prints_usage_and_the_idle_default(self):
         for flag in ("--help", "-h"):
@@ -315,7 +344,7 @@ class Help(unittest.TestCase):
 
 
 # Writes ~/.claude.json the way Claude Code 2.1.322 does: remove then add-json moves the
-# entry to the end, the JSON is stored as given, 2-space indent, no trailing newline.
+# entry to the end, the JSON is stored as given in UTF-8, 2-space indent, no trailing newline.
 FAKE_CLAUDE = r"""#!%s
 import json, os, sys
 home = os.environ.get("CLAUDE_CONFIG_DIR") or os.environ["HOME"]
@@ -324,7 +353,7 @@ with open(os.path.join(os.environ["HOME"], "claude-calls.log"), "a") as log:
     log.write(json.dumps(sys.argv[1:]) + "\n")
 args = sys.argv[1:]
 assert args[:1] == ["mcp"] and args[2:4] == ["-s", "user"], args
-with open(path) as f:
+with open(path, encoding="utf-8") as f:
     config = json.load(f)
 servers = config.setdefault("mcpServers", {})
 if args[1] == "remove":
@@ -337,7 +366,7 @@ elif args[1] == "add-json":
     servers[args[4]] = json.loads(args[5])
 else:
     sys.exit("unknown command")
-with open(path, "w") as f:
+with open(path, "w", encoding="utf-8") as f:
     f.write(json.dumps(config, indent=2, ensure_ascii=False))
 """ % sys.executable
 
@@ -355,13 +384,17 @@ class WrapUnwrap(unittest.TestCase):
         with open(claude, "w") as f:
             f.write(FAKE_CLAUDE)
         os.chmod(claude, 0o755)
-        self.env = {**os.environ, "HOME": self.home,
+        if os.name == "nt":
+            # npm installs claude as claude.cmd, which also runs every argument through cmd.exe.
+            with open(claude + ".cmd", "w") as f:
+                f.write('@"%s" "%%~dp0claude" %%*\n' % sys.executable)
+        self.env = {**os.environ, "HOME": self.home, "USERPROFILE": self.home,
                     "PATH": bin_dir + os.pathsep + os.environ["PATH"]}
         self.env.pop("CLAUDE_CONFIG_DIR", None)
         self.config = os.path.join(self.home, ".claude.json")
 
     def write_config(self, servers):
-        with open(self.config, "w") as f:
+        with open(self.config, "w", encoding="utf-8") as f:
             f.write(json.dumps({"numStartups": 3, "mcpServers": servers,
                                 "projects": {"/tmp/x": {"mcpServers": {}}}},
                                indent=2, ensure_ascii=False))
@@ -370,7 +403,7 @@ class WrapUnwrap(unittest.TestCase):
             return f.read()
 
     def servers(self):
-        with open(self.config) as f:
+        with open(self.config, encoding="utf-8") as f:
             return json.load(f)["mcpServers"]
 
     def nap(self, *args):
@@ -431,7 +464,9 @@ class WrapUnwrap(unittest.TestCase):
         backup = os.path.join(self.home, self.backups()[0])
         with open(backup, "rb") as f:
             self.assertEqual(f.read(), before)
-        self.assertEqual(os.stat(backup).st_mode & 0o777, 0o600)
+        # Windows has no mode bits; the backup takes the ACL of the profile folder.
+        if os.name != "nt":
+            self.assertEqual(os.stat(backup).st_mode & 0o777, 0o600)
 
     def test_http_and_sse_servers_are_never_removed(self):
         # An http server after a wrapped one cannot keep its place without a remove,
@@ -495,10 +530,10 @@ class WrapUnwrap(unittest.TestCase):
     def test_unwrap_keeps_env_edited_after_wrap(self):
         self.write_config(self.mixed_servers())
         self.nap("wrap")
-        with open(self.config) as f:
+        with open(self.config, encoding="utf-8") as f:
             config = json.load(f)
         config["mcpServers"]["bare"]["env"]["NOTES"] = "/srv/notes"
-        with open(self.config, "w") as f:
+        with open(self.config, "w", encoding="utf-8") as f:
             f.write(json.dumps(config, indent=2))
         self.nap("unwrap")
         bare = self.servers()["bare"]
@@ -515,7 +550,7 @@ class WrapUnwrap(unittest.TestCase):
         self.write_config({"stand-in": {"command": sys.executable, "args": [server, tools_file]}})
         self.nap("wrap")
         entry = self.servers()["stand-in"]
-        proc = subprocess.Popen([entry["command"], *entry["args"]], env=self.env, text=True,
+        proc = subprocess.Popen([entry["command"], *entry["args"]], env=self.env, encoding="utf-8",
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.addCleanup(proc.wait)
         self.addCleanup(proc.stdout.close)
@@ -532,7 +567,7 @@ class WrapUnwrap(unittest.TestCase):
         reply = {}
         while reply.get("id") != 2:
             reply = json.loads(proc.stdout.readline())
-        self.assertEqual(reply["result"]["content"][0]["text"], "called")
+        self.assertEqual(reply["result"]["content"][0]["text"], "called a@example.com")
 
 
 if __name__ == "__main__":

@@ -54,6 +54,8 @@ class Lazy:
     def __init__(self, name, cmd, idle, reauth):
         self.cache_path = os.path.join(CACHE_DIR, name + ".json")
         self.cmd = cmd
+        # Popen on Windows finds npx.exe but not npx.cmd.
+        self.argv = [shutil.which(cmd[0]) or cmd[0]] + cmd[1:]
         self.idle = idle
         self.reauth = reauth
         self.login = None
@@ -102,16 +104,18 @@ class Lazy:
         # A server stopped for idleness leaves its exit marker behind; drop it.
         while not self.internal.empty():
             self.internal.get_nowait()
-        self.child = subprocess.Popen(
-            self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1
+        # MCP is UTF-8 whatever the locale; Windows pipes would default to cp1252.
+        child = self.child = subprocess.Popen(
+            self.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8", bufsize=1
         )
-        threading.Thread(target=self.pump_child, args=(self.child,), daemon=True).start()
+        threading.Thread(target=self.pump_child, args=(child,), daemon=True).start()
         self.send_child({"jsonrpc": "2.0", "id": INIT_ID, "method": "initialize",
                          "params": self.client_init})
         try:
             init = self.await_internal(INIT_ID)
         except (queue.Empty, OSError):
-            self.child.kill()
+            # A server that exited has already been cleared from self.child by pump_child.
+            kill(child)
             self.child = None
             raise
         self.send_child({"jsonrpc": "2.0", "method": "notifications/initialized"})
@@ -192,7 +196,7 @@ class Lazy:
         try:
             child.wait(5)
         except subprocess.TimeoutExpired:
-            child.kill()
+            kill(child)
 
     def start_login(self):
         with self.lock:
@@ -205,8 +209,9 @@ class Lazy:
                 url = None
                 self.login_url = None
                 self.login = subprocess.Popen(
-                    self.cmd + [self.reauth], stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                    self.argv + [self.reauth], stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8",
+                    errors="replace")
                 threading.Thread(target=self.watch_login, args=(self.login,), daemon=True).start()
         if url:
             self.open_login(url)
@@ -215,6 +220,9 @@ class Lazy:
         self.login_opened = time.monotonic()
         opener = "open" if sys.platform == "darwin" else "xdg-open"
         try:
+            if sys.platform == "win32":
+                os.startfile(url)
+                return
             # stdout is the MCP channel, so the opener must not write to it.
             subprocess.run([opener, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except OSError:
@@ -222,7 +230,7 @@ class Lazy:
 
     def watch_login(self, login):
         # Unanswered after 10 minutes: free the callback port so a later failure can retry.
-        timer = threading.Timer(600, login.kill)
+        timer = threading.Timer(600, kill, (login,))
         timer.start()
         for line in login.stdout:
             found = LOGIN_URL.search(line)
@@ -289,6 +297,7 @@ class Lazy:
         # --idle 0 keeps a server that holds state, such as a browser, running once started.
         if self.idle > 0:
             threading.Thread(target=self.reap_idle, daemon=True).start()
+        sys.stdin.reconfigure(encoding="utf-8")
         for line in sys.stdin:
             try:
                 msg = json.loads(line)
@@ -303,9 +312,18 @@ class Lazy:
                     self.send_client({"jsonrpc": "2.0", "id": msg["id"], "error": {
                         "code": -32603, "message": "could not start MCP server: %s" % err}})
         if self.child:
-            self.child.kill()
+            kill(self.child)
         if self.login:
-            self.login.kill()
+            kill(self.login)
+
+
+def kill(proc):
+    if sys.platform != "win32":
+        proc.kill()
+        return
+    # npx.cmd is cmd.exe running node running the server; kill() would end only cmd.exe.
+    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 USAGE = """usage: mcp-nap wrap [NAME...] [--idle SECONDS]
@@ -330,8 +348,8 @@ def runner(entry):
     # python3 mcp_nap.py, uvx mcp-nap@0.1.0 and a bare mcp-nap all name it in the first two.
     for i, word in enumerate(words[:2]):
         stem = os.path.basename(word).split("@")[0].replace("_", "-")
-        if stem.endswith(".py"):
-            stem = stem[:-3]
+        if stem.endswith((".py", ".exe")):
+            stem = os.path.splitext(stem)[0]
         if stem in ("mcp-nap", "mcp-lazy") and "--" in words[i + 1:]:
             return stem, i
     return None, None
@@ -391,7 +409,7 @@ def saved_entries(path, name):
     found = []
     for backup in sorted(glob.glob(path + ".mcp-nap-*"), reverse=True):
         try:
-            with open(backup) as f:
+            with open(backup, encoding="utf-8") as f:
                 found.append(json.load(f)["mcpServers"][name])
         except (OSError, ValueError, KeyError):
             pass
@@ -406,7 +424,7 @@ def rewrite(command, argv):
         int(idle)
         argv = argv[:at] + argv[at + 2:]
     path = config_path()
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         servers = json.load(f).get("mcpServers", {})
     missing = [name for name in argv if name not in servers]
     if missing:
