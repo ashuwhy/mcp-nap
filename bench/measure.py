@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
 """Measures what mcp-nap saves: resident memory with N sessions open, and the delay it adds.
 
-    python3 bench/measure.py [--sessions 1,3,5] [--reps 3] [--skip-uvx]
+    python3 bench/measure.py [--sessions 1,3,5] [--reps 3] [--skip-uv]
 
 A session here is what Claude Code does at startup: spawn every configured stdio
 server, send initialize, notifications/initialized and tools/list, then sit idle.
 Each mode runs the same four npx servers, pinned so no run waits on the registry:
 
     bare     npx -y <server>
+    tool     mcp-nap <name> -- npx -y <server>, from `uv tool install <wheel>` into a temp dir
     python3  python3 mcp_nap.py <name> -- npx -y <server>
-    uvx      uvx --from <wheel built by `uv build`> mcp-nap <name> -- npx -y <server>
+    uvx      uvx --from <wheel> mcp-nap <name> -- npx -y <server>
+
+The wheel is built from this checkout by `uv build`; tool and uvx need uv.
 
 Memory is RSS summed over the process trees this script started, read from
 `ps -axo pid=,ppid=,rss=` with the wrapper caches already warm, so a wrapped server is
 asleep, the state every session after the first sees. RSS counts shared pages (the
 node binary, libc) once per process, so absolute numbers run high for every mode;
 the difference between modes is the part to read. Pages the kernel has compressed
-under memory pressure do not count, so the script prints free memory first.
+under memory pressure do not count, so on macOS the script also reads how much the
+compressor grew while each row was measured and flags the row if it did.
 
 No command line of any process is read or printed; only pid, ppid and rss.
 """
@@ -159,6 +163,18 @@ def available_mb():
     return None
 
 
+def compressed_mb():
+    """MB held by the macOS memory compressor; None elsewhere."""
+    if sys.platform != "darwin":
+        return None
+    stats = subprocess.run(["vm_stat"], capture_output=True, text=True).stdout
+    page = int(stats.split("page size of ")[1].split()[0])
+    for line in stats.splitlines():
+        if line.startswith("Pages occupied by compressor:"):
+            return int(line.split(":")[1].strip().rstrip(".")) * page // 2**20
+    return None
+
+
 def build_wheel(out):
     if not shutil.which("uv"):
         return None
@@ -166,12 +182,28 @@ def build_wheel(out):
     return glob.glob(os.path.join(out, "mcp_nap-*.whl"))[0]
 
 
+def install_tool(wheel, root):
+    """`uv tool install` into root, the way a user installs it; returns the mcp-nap path."""
+    env = {**os.environ, "UV_TOOL_DIR": os.path.join(root, "tools"),
+           "UV_TOOL_BIN_DIR": os.path.join(root, "bin")}
+    subprocess.run(["uv", "tool", "install", "-q", wheel], env=env, check=True)
+    python = os.path.join(root, "tools", "mcp-nap", "bin", "python")
+    version = subprocess.run([python, "-c", "import platform; print(platform.python_version())"],
+                             capture_output=True, text=True).stdout.strip()
+    return os.path.join(root, "bin", "mcp-nap"), version
+
+
 def mode_argv(mode, wheel, name, cmd):
     if mode == "bare":
         return cmd
     if mode == "python3":
         return [sys.executable, NAP, name, "--"] + cmd
+    if mode == "tool":
+        return [TOOL_BIN, name, "--"] + cmd
     return ["uvx", "--from", wheel, "mcp-nap", name, "--"] + cmd
+
+
+TOOL_BIN = None
 
 
 def open_all(mode, wheel, env, sessions):
@@ -199,17 +231,21 @@ def open_all(mode, wheel, env, sessions):
 
 
 def memory(mode, wheel, env, sessions):
-    """Total MB for all trees, the wrapper processes' MB, and whether uvx stayed a parent."""
+    """Total MB for all trees, the wrapper processes' MB, how often uvx stayed a parent,
+    and MB the compressor grew by meanwhile."""
+    squeezed = compressed_mb()
     conns = open_all(mode, wheel, env, sessions)
     try:
         time.sleep(3)
         rss, children = process_table()
+        if squeezed is not None:
+            squeezed = compressed_mb() - squeezed
         total = wrapper = 0
         uvx_parent = 0
         for conn in conns:
             pids = tree(conn.proc.pid, children)
             total += sum(rss.get(p, 0) for p in pids)
-            if mode == "python3":
+            if mode in ("python3", "tool"):
                 wrapper += rss.get(conn.proc.pid, 0)
             elif mode == "uvx":
                 # uvx either execs mcp-nap or stays as its parent; count both layers.
@@ -217,7 +253,7 @@ def memory(mode, wheel, env, sessions):
                 wrapper += rss.get(conn.proc.pid, 0) + sum(rss.get(k, 0) for k in kids
                                                            if not children.get(k))
                 uvx_parent += bool(kids)
-        return total / 1024, wrapper / 1024, uvx_parent
+        return total / 1024, wrapper / 1024, uvx_parent, squeezed
     finally:
         for conn in conns:
             conn.close()
@@ -247,7 +283,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--sessions", default="1,3,5")
     parser.add_argument("--reps", type=int, default=3)
-    parser.add_argument("--skip-uvx", action="store_true")
+    parser.add_argument("--skip-uv", action="store_true", help="bare and python3 only")
     opts = parser.parse_args()
     counts = [int(n) for n in opts.sessions.split(",")]
 
@@ -255,12 +291,19 @@ def main():
     cache = os.path.join(tmp, "cache")
     env = {**os.environ, **ENV_NOTE, "XDG_CACHE_HOME": cache}
     try:
-        wheel = None if opts.skip_uvx else build_wheel(os.path.join(tmp, "dist"))
-        modes = ["bare", "python3"] + (["uvx"] if wheel else [])
+        wheel = None if opts.skip_uv else build_wheel(os.path.join(tmp, "dist"))
+        modes = ["bare", "python3"]
+        tool_python = None
+        if wheel:
+            global TOOL_BIN
+            TOOL_BIN, tool_python = install_tool(wheel, os.path.join(tmp, "uv"))
+            modes = ["bare", "tool", "python3", "uvx"]
 
         print("machine: %s %s, %d GB RAM, %s free at start, Python %s, node %s"
               % (platform.system(), platform.machine(), os_ram_gb(), mb(available_mb()),
                  platform.python_version(), node_version()))
+        if tool_python:
+            print("uv %s, uv tool install picked Python %s" % (uv_version(), tool_python))
         print("env: " + " ".join("%s=%s" % kv for kv in ENV_NOTE.items()))
         print()
 
@@ -288,9 +331,8 @@ def main():
         for n in counts:
             need = mem.get((counts[0], "bare"), (400 * len(SERVERS),))[0] / counts[0] * n
             free = available_mb()
-            if free is not None and free < need * 1.5:
-                print("skipped %d sessions: %s free, about %s needed"
-                      % (n, mb(free), mb(need * 1.5)))
+            if free is not None and free < need:
+                print("skipped %d sessions: %s free, about %s needed" % (n, mb(free), mb(need)))
                 continue
             for mode in modes:
                 mem[n, mode] = memory(mode, wheel, env, n)
@@ -311,19 +353,26 @@ def main():
         print()
         biggest = max(n for n in counts if (n, "bare") in mem)
         for mode in modes[1:]:
-            total, wrapper, parents = mem[biggest, mode]
+            total, wrapper, parents, _ = mem[biggest, mode]
             wrappers = biggest * len(SERVERS)
             line = "%s wrapper: %.1f MB per wrapped server" % (label(mode), wrapper / wrappers)
             if mode == "uvx":
                 line += ", uvx stayed as parent in %d of %d" % (parents, wrappers)
             print("- " + line)
+        squeezed = [(n, mode, mem[n, mode][3]) for n, mode in sorted(mem)
+                    if (mem[n, mode][3] or 0) > 50]
+        for n, mode, grew in squeezed:
+            print("- memory pressure at %d sessions, %s: the compressor grew %s while measuring, "
+                  "so that cell reads up to that much low" % (n, label(mode), mb(grew)))
+        if mem and not squeezed and compressed_mb() is not None:
+            print("- no memory pressure: the compressor grew under 50 MB during every measurement")
         print()
-        print("Delay, median of %d runs (cold = no mcp-nap cache yet, asleep = warm cache, "
-              "server not started):" % opts.reps)
+        print("Delay, median of %d runs (nap = python3 mcp_nap.py; cold = no mcp-nap cache "
+              "yet, asleep = warm cache, server not started):" % opts.reps)
         print()
         head = ["server", "bare start", "nap start cold", "nap start warm"]
         if "uvx" in modes:
-            head.append("uvx start warm")
+            head += ["uv tool start warm", "uvx start warm"]
         head += ["bare call", "nap call asleep"]
         print("| " + " | ".join(head) + " |")
         print("|---|" + "---|" * (len(head) - 1))
@@ -331,7 +380,7 @@ def main():
             row = [name, fmt(lat[name, "bare", False][0]), fmt(lat[name, "python3", True][0]),
                    fmt(lat[name, "python3", False][0])]
             if "uvx" in modes:
-                row.append(fmt(lat[name, "uvx", False][0]))
+                row += [fmt(lat[name, "tool", False][0]), fmt(lat[name, "uvx", False][0])]
             row += [fmt(lat[name, "bare", False][1]), fmt(lat[name, "python3", False][1])]
             print("| " + " | ".join(row) + " |")
     finally:
@@ -339,7 +388,8 @@ def main():
 
 
 def label(mode):
-    return {"bare": "bare", "python3": "mcp-nap (python3)", "uvx": "mcp-nap (uvx)"}[mode]
+    return {"bare": "bare", "tool": "mcp-nap (uv tool install)",
+            "python3": "mcp-nap (python3 mcp_nap.py)", "uvx": "mcp-nap (uvx)"}[mode]
 
 
 def mb(value):
@@ -354,6 +404,11 @@ def os_ram_gb():
         return int(out.stdout) // 2**30
     with open("/proc/meminfo") as f:
         return int(f.readline().split()[1]) // 2**20
+
+
+def uv_version():
+    return subprocess.run(["uv", "--version"], capture_output=True,
+                          text=True).stdout.split()[1]
 
 
 def node_version():
