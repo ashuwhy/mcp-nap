@@ -23,10 +23,12 @@ reads the new token. google-docs needs this because its OAuth app is in Testing
 mode, where Google kills the refresh token 7 days after every login.
 """
 
+import glob
 import json
 import os
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -276,13 +278,164 @@ class Lazy:
             self.login.kill()
 
 
+USAGE = """usage: mcp-nap wrap [NAME...] [--idle SECONDS]
+       mcp-nap unwrap [NAME...]
+       mcp-nap <name> [--idle SECONDS] [--reauth ARG] -- <command> [args...]"""
+
+
+def config_path():
+    return os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~"),
+                        ".claude.json")
+
+
+def is_stdio(entry):
+    return entry.get("type", "stdio") == "stdio" and "command" in entry
+
+
+def runner(entry):
+    """Which wrapper runs a server (mcp-nap or mcp-lazy) and where its own args start."""
+    words = [entry["command"]] + entry.get("args", [])
+    # python3 mcp_nap.py, uvx mcp-nap@0.1.0 and a bare mcp-nap all name it in the first two.
+    for i, word in enumerate(words[:2]):
+        stem = os.path.basename(word).split("@")[0].replace("_", "-")
+        if stem.endswith(".py"):
+            stem = stem[:-3]
+        if stem in ("mcp-nap", "mcp-lazy") and "--" in words[i + 1:]:
+            return stem, i
+    return None, None
+
+
+def own_command():
+    script = os.path.abspath(sys.argv[0])
+    if script.endswith(".py"):
+        return [sys.executable, script]
+    # A script inside uv's cache is gone after the next `uv cache clean`; go through uvx.
+    if os.sep + "uv" + os.sep in script and "archive-v" in script:
+        return [shutil.which("uvx") or "uvx", "mcp-nap"]
+    return [script]
+
+
+def claude_mcp(*args):
+    claude = shutil.which("claude")
+    if not claude:
+        sys.exit("mcp-nap: no `claude` on PATH; it edits the config so live sessions don't clobber it")
+    done = subprocess.run([claude, "mcp", args[0], "-s", "user", *args[1:]],
+                          capture_output=True, text=True)
+    if done.returncode != 0:
+        raise OSError((done.stderr or done.stdout).strip())
+
+
+def wrap_entry(name, entry, idle):
+    nap = own_command() + [name] + (["--idle", idle] if idle is not None else [])
+    wrapped = {}
+    for key, value in entry.items():
+        if key == "command":
+            wrapped["command"] = nap[0]
+            wrapped["args"] = nap[1:] + ["--", entry["command"]] + entry.get("args", [])
+        elif key != "args":
+            wrapped[key] = value
+    return wrapped
+
+
+def unwrap_entry(entry, start, backups):
+    words = [entry["command"]] + entry["args"]
+    original = words[words.index("--", start + 1) + 1:]
+    unwrapped = {}
+    for key, value in entry.items():
+        if key == "command":
+            unwrapped["command"] = original[0]
+        elif key == "args":
+            unwrapped["args"] = original[1:]
+        else:
+            unwrapped[key] = value
+    # wrap adds args to a server that had none; only a backup knows it was missing.
+    if not original[1:] and any(
+            b.get("command") == original[0] and "args" not in b for b in backups):
+        del unwrapped["args"]
+    return unwrapped
+
+
+def saved_entries(path, name):
+    found = []
+    for backup in sorted(glob.glob(path + ".mcp-nap-*"), reverse=True):
+        try:
+            with open(backup) as f:
+                found.append(json.load(f)["mcpServers"][name])
+        except (OSError, ValueError, KeyError):
+            pass
+    return found
+
+
+def rewrite(command, argv):
+    idle = None
+    if "--idle" in argv:
+        at = argv.index("--idle")
+        idle = argv[at + 1]
+        int(idle)
+        argv = argv[:at] + argv[at + 2:]
+    path = config_path()
+    with open(path) as f:
+        servers = json.load(f).get("mcpServers", {})
+    missing = [name for name in argv if name not in servers]
+    if missing:
+        sys.exit("mcp-nap: no user-scoped MCP server named " + ", ".join(missing))
+    wanted = argv or list(servers)
+    changed = {}
+    for name in wanted:
+        entry = servers[name]
+        if not is_stdio(entry):
+            print("left %s alone: %s server" % (name, entry.get("type")))
+            continue
+        tool, start = runner(entry)
+        if command == "wrap" and tool:
+            print("left %s alone: already runs through %s" % (name, tool))
+        elif command == "wrap":
+            changed[name] = wrap_entry(name, entry, idle)
+        elif tool == "mcp-nap":
+            changed[name] = unwrap_entry(entry, start, saved_entries(path, name))
+        elif argv:
+            print("left %s alone: not run by mcp-nap" % name)
+    if not changed:
+        print("nothing to %s" % command)
+        return
+    backup = path + time.strftime(".mcp-nap-%Y%m%d-%H%M%S")
+    shutil.copy2(path, backup)
+    print("backup: " + backup)
+    # remove + add-json moves a server to the end, so re-adding every stdio server from
+    # the first change on keeps the order. http and sse servers are never removed:
+    # remove also deletes their OAuth tokens.
+    names = list(servers)
+    first = min(names.index(name) for name in changed)
+    passed = [n for n in names[first:] if not is_stdio(servers[n])]
+    for name in names[first:]:
+        if not is_stdio(servers[name]):
+            continue
+        new = changed.get(name, servers[name])
+        claude_mcp("remove", name)
+        try:
+            claude_mcp("add-json", name, json.dumps(new, ensure_ascii=False))
+        except OSError as err:
+            claude_mcp("add-json", name, json.dumps(servers[name], ensure_ascii=False))
+            sys.exit("mcp-nap: claude mcp add-json %s failed, put the old entry back: %s\n"
+                     "The file before this run is %s" % (name, err, backup))
+    print("%sped: %s" % (command, ", ".join(changed)))
+    if passed:
+        print("note: the servers after %s in %s changed order, because %s cannot be removed "
+              "and re-added without losing its login. The order does not change how Claude "
+              "Code runs them." % (names[first], path, ", ".join(passed)))
+    print("Restart open Claude Code sessions to pick this up.")
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["--version"]:
         print("mcp-nap", __version__)
         return
+    if argv[:1] in (["wrap"], ["unwrap"]) and "--" not in argv:
+        rewrite(argv[0], argv[1:])
+        return
     if "--" not in argv or len(argv) < 3:
-        sys.exit("usage: mcp-nap <name> [--idle SECONDS] [--reauth ARG] -- <command> [args...]")
+        sys.exit(USAGE)
     split = argv.index("--")
     opts, cmd = argv[:split], argv[split + 1:]
     idle = 600

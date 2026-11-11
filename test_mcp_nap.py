@@ -219,5 +219,226 @@ class IdleStop(unittest.TestCase):
         self.assertEqual(self.starts_after_two_calls_apart("0"), 1)
 
 
+# Writes ~/.claude.json the way Claude Code 2.1.322 does: remove then add-json moves the
+# entry to the end, the JSON is stored as given, 2-space indent, no trailing newline.
+FAKE_CLAUDE = r"""#!%s
+import json, os, sys
+home = os.environ.get("CLAUDE_CONFIG_DIR") or os.environ["HOME"]
+path = os.path.join(home, ".claude.json")
+with open(os.path.join(os.environ["HOME"], "claude-calls.log"), "a") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\n")
+args = sys.argv[1:]
+assert args[:1] == ["mcp"] and args[2:4] == ["-s", "user"], args
+with open(path) as f:
+    config = json.load(f)
+servers = config.setdefault("mcpServers", {})
+if args[1] == "remove":
+    if args[4] not in servers:
+        sys.exit("No user-scoped MCP server found with name: " + args[4])
+    del servers[args[4]]
+elif args[1] == "add-json":
+    if args[4] in servers:
+        sys.exit("MCP server %%s already exists in user config" %% args[4])
+    servers[args[4]] = json.loads(args[5])
+else:
+    sys.exit("unknown command")
+with open(path, "w") as f:
+    f.write(json.dumps(config, indent=2, ensure_ascii=False))
+""" % sys.executable
+
+LAZY = "/home/me/.local/bin/mcp-lazy"
+
+
+class WrapUnwrap(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = tmp.name
+        bin_dir = os.path.join(self.home, "bin")
+        os.mkdir(bin_dir)
+        claude = os.path.join(bin_dir, "claude")
+        with open(claude, "w") as f:
+            f.write(FAKE_CLAUDE)
+        os.chmod(claude, 0o755)
+        self.env = {**os.environ, "HOME": self.home,
+                    "PATH": bin_dir + os.pathsep + os.environ["PATH"]}
+        self.env.pop("CLAUDE_CONFIG_DIR", None)
+        self.config = os.path.join(self.home, ".claude.json")
+
+    def write_config(self, servers):
+        with open(self.config, "w") as f:
+            f.write(json.dumps({"numStartups": 3, "mcpServers": servers,
+                                "projects": {"/tmp/x": {"mcpServers": {}}}},
+                               indent=2, ensure_ascii=False))
+        os.chmod(self.config, 0o600)
+        with open(self.config, "rb") as f:
+            return f.read()
+
+    def servers(self):
+        with open(self.config) as f:
+            return json.load(f)["mcpServers"]
+
+    def nap(self, *args):
+        return subprocess.run([sys.executable, NAP, *args], env=self.env,
+                              capture_output=True, text=True, timeout=60)
+
+    def claude_calls(self):
+        try:
+            with open(os.path.join(self.home, "claude-calls.log")) as log:
+                return [json.loads(line) for line in log]
+        except FileNotFoundError:
+            return []
+
+    def backups(self):
+        return [n for n in os.listdir(self.home) if n.startswith(".claude.json.mcp-nap-")]
+
+    def mixed_servers(self):
+        return {
+            "remote": {"type": "http", "url": "https://mcp.example.com/mcp"},
+            "files": {"command": "npx", "args": ["-y", "@scope/files", "/tmp"]},
+            "gmail": {"type": "stdio", "command": LAZY,
+                      "args": ["gmail", "--", "node", "gmail.js"], "env": {"K": "v"}},
+            "bare": {"type": "stdio", "command": "/usr/local/bin/notes-mcp",
+                     "env": {"NOTES": "~/notes ü"}},
+        }
+
+    def test_wrap_routes_every_stdio_server_through_mcp_nap_in_place(self):
+        self.write_config(self.mixed_servers())
+        run = self.nap("wrap")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        servers = self.servers()
+        self.assertEqual(list(servers), ["remote", "files", "gmail", "bare"])
+        self.assertEqual(servers["remote"], self.mixed_servers()["remote"])
+        self.assertEqual(servers["gmail"], self.mixed_servers()["gmail"])
+        files = servers["files"]
+        self.assertEqual(files["args"][files["args"].index("--") - 1], "files")
+        self.assertEqual(files["args"][files["args"].index("--") + 1:],
+                         ["npx", "-y", "@scope/files", "/tmp"])
+        bare = servers["bare"]
+        self.assertEqual(list(bare), ["type", "command", "args", "env"])
+        self.assertEqual(bare["args"][bare["args"].index("--") + 1:], ["/usr/local/bin/notes-mcp"])
+        self.assertEqual(bare["env"], {"NOTES": "~/notes ü"})
+        self.assertIn("gmail", run.stdout)
+        self.assertEqual(len(self.backups()), 1)
+        self.assertIn(self.backups()[0], run.stdout)
+
+    def test_wrap_then_unwrap_leaves_the_file_byte_identical(self):
+        before = self.write_config(self.mixed_servers())
+        self.assertEqual(self.nap("wrap").returncode, 0)
+        run = self.nap("unwrap")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        with open(self.config, "rb") as f:
+            self.assertEqual(f.read(), before)
+
+    def test_backup_is_the_untouched_file_and_private(self):
+        before = self.write_config(self.mixed_servers())
+        self.nap("wrap")
+        backup = os.path.join(self.home, self.backups()[0])
+        with open(backup, "rb") as f:
+            self.assertEqual(f.read(), before)
+        self.assertEqual(os.stat(backup).st_mode & 0o777, 0o600)
+
+    def test_http_and_sse_servers_are_never_removed(self):
+        # An http server after a wrapped one cannot keep its place without a remove,
+        # and remove deletes its OAuth tokens, so the order gives way instead.
+        servers = self.mixed_servers()
+        servers["events"] = {"type": "sse", "url": "https://sse.example.com"}
+        servers["late"] = {"command": "late-mcp"}
+        self.write_config({k: servers[k] for k in ["files", "remote", "events", "late"]})
+        run = self.nap("wrap")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        touched = {call[4] for call in self.claude_calls()}
+        self.assertNotIn("remote", touched)
+        self.assertNotIn("events", touched)
+        self.assertEqual(list(self.servers()), ["remote", "events", "files", "late"])
+        self.assertIn("order", run.stdout)
+        self.assertEqual(self.nap("unwrap").returncode, 0)
+        touched = {call[4] for call in self.claude_calls()}
+        self.assertNotIn("remote", touched)
+        self.assertNotIn("events", touched)
+
+    def test_named_servers_only_and_idle_is_written(self):
+        self.write_config(self.mixed_servers())
+        run = self.nap("wrap", "bare", "--idle", "0")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        servers = self.servers()
+        self.assertEqual(servers["files"], self.mixed_servers()["files"])
+        args = servers["bare"]["args"]
+        self.assertEqual(args[args.index("--idle") + 1], "0")
+        self.assertLess(args.index("--idle"), args.index("--"))
+
+    def test_wrapping_twice_changes_nothing_the_second_time(self):
+        self.write_config(self.mixed_servers())
+        self.nap("wrap")
+        with open(self.config, "rb") as f:
+            once = f.read()
+        calls = len(self.claude_calls())
+        run = self.nap("wrap")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        with open(self.config, "rb") as f:
+            self.assertEqual(f.read(), once)
+        self.assertEqual(len(self.claude_calls()), calls)
+        self.assertEqual(len(self.backups()), 1)
+
+    def test_unwrap_leaves_mcp_lazy_servers_alone(self):
+        before = self.write_config({"gmail": self.mixed_servers()["gmail"]})
+        run = self.nap("unwrap")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        with open(self.config, "rb") as f:
+            self.assertEqual(f.read(), before)
+        self.assertEqual(self.claude_calls(), [])
+
+    def test_unknown_name_fails_without_touching_anything(self):
+        before = self.write_config(self.mixed_servers())
+        run = self.nap("wrap", "nope")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("nope", run.stderr)
+        with open(self.config, "rb") as f:
+            self.assertEqual(f.read(), before)
+        self.assertEqual(self.claude_calls(), [])
+
+    def test_unwrap_keeps_env_edited_after_wrap(self):
+        self.write_config(self.mixed_servers())
+        self.nap("wrap")
+        with open(self.config) as f:
+            config = json.load(f)
+        config["mcpServers"]["bare"]["env"]["NOTES"] = "/srv/notes"
+        with open(self.config, "w") as f:
+            f.write(json.dumps(config, indent=2))
+        self.nap("unwrap")
+        bare = self.servers()["bare"]
+        self.assertEqual(bare, {"type": "stdio", "command": "/usr/local/bin/notes-mcp",
+                                "env": {"NOTES": "/srv/notes"}})
+
+    def test_wrapped_entry_runs_the_server(self):
+        server = os.path.join(self.home, "stand_in.py")
+        with open(server, "w") as f:
+            f.write(STAND_IN)
+        tools_file = os.path.join(self.home, "tools.json")
+        with open(tools_file, "w") as f:
+            json.dump(DRAFT_V1, f)
+        self.write_config({"stand-in": {"command": sys.executable, "args": [server, tools_file]}})
+        self.nap("wrap")
+        entry = self.servers()["stand-in"]
+        proc = subprocess.Popen([entry["command"], *entry["args"]], env=self.env, text=True,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(proc.stdin.close)
+        for msg in [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                    "protocolVersion": "2025-06-18", "capabilities": {},
+                    "clientInfo": {"name": "test", "version": "0"}}},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                 "params": {"name": "createDraft", "arguments": {"to": "a@example.com"}}}]:
+            proc.stdin.write(json.dumps(msg) + "\n")
+        proc.stdin.flush()
+        reply = {}
+        while reply.get("id") != 2:
+            reply = json.loads(proc.stdout.readline())
+        self.assertEqual(reply["result"]["content"][0]["text"], "called")
+
+
 if __name__ == "__main__":
     unittest.main()
