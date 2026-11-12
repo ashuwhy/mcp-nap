@@ -6,8 +6,9 @@
 Claude Code starts every configured stdio server with each session, so three open
 sessions meant three copies of a 250 MB node server nobody was calling. This answers
 initialize, tools/list and the resource and prompt lists from a cache written the last
-time the real server ran,
-starts the server on the first other request, and stops it after --idle seconds
+time the real server ran, takes resource subscriptions and the log level itself and hands
+them to the server when it starts, starts the server on the first other request, and
+stops it after --idle seconds
 (default 600) with nothing in flight; --idle 0 never stops it. The first run has no cache, so it starts the
 server once to fill it.
 
@@ -42,7 +43,13 @@ TOOLS_ID = "mcp-nap-tools"
 # Claude Code asks for these right after tools/list when the server declares the capability.
 LISTS = {"resources/list": "resources", "resources/templates/list": "resources",
          "prompts/list": "prompts"}
-INTERNAL_IDS = (INIT_ID, TOOLS_ID) + tuple("mcp-nap-" + method for method in LISTS)
+# Clients send these on connect (Cursor subscribes, VS Code sets the log level), so a
+# sleeping server answers them itself, as far as its cached capabilities say it can.
+ASLEEP = {"resources/subscribe": ("resources", "subscribe"),
+          "resources/unsubscribe": ("resources", "subscribe"),
+          "logging/setLevel": ("logging", None), "completion/complete": ("completions", None)}
+REPLAYED = ("logging/setLevel", "resources/subscribe")
+INTERNAL_IDS = (INIT_ID, TOOLS_ID) + tuple("mcp-nap-" + method for method in (*LISTS, *REPLAYED))
 __version__ = "0.1.2"
 
 LOGIN_URL = re.compile(r"https://\S+")
@@ -63,6 +70,8 @@ class Lazy:
         self.login_opened = 0.0
         self.child = None
         self.client_init = None
+        self.log_level = None
+        self.subscribed = {}
         self.in_flight = set()
         self.last_used = time.monotonic()
         self.internal = queue.Queue()
@@ -119,15 +128,19 @@ class Lazy:
             self.child = None
             raise
         self.send_child({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        declared = init.get("result", {}).get("capabilities", {})
+        # What the client asked of the server while it slept, or of an earlier copy.
+        if self.log_level and "logging" in declared:
+            self.ask_child("logging/setLevel", {"level": self.log_level})
+        if (declared.get("resources") or {}).get("subscribe"):
+            for uri in self.subscribed:
+                self.ask_child("resources/subscribe", {"uri": uri})
         self.send_child({"jsonrpc": "2.0", "id": TOOLS_ID, "method": "tools/list", "params": {}})
         tools = self.await_internal(TOOLS_ID)
-        declared = init.get("result", {}).get("capabilities", {})
         lists = {}
         for method, capability in LISTS.items():
             if capability in declared:
-                self.send_child({"jsonrpc": "2.0", "id": "mcp-nap-" + method,
-                                 "method": method, "params": {}})
-                reply = self.await_internal("mcp-nap-" + method)
+                reply = self.ask_child(method, {})
                 lists[method] = {k: reply[k] for k in ("result", "error") if k in reply}
         if "result" in init and "result" in tools:
             served = self.cache
@@ -146,6 +159,23 @@ class Lazy:
                                       if served["lists"].get(m) != lists.get(m)}):
                 self.send_client({"jsonrpc": "2.0",
                                   "method": "notifications/%s/list_changed" % capability})
+
+    def ask_child(self, method, params):
+        self.send_child({"jsonrpc": "2.0", "id": "mcp-nap-" + method, "method": method,
+                         "params": params})
+        return self.await_internal("mcp-nap-" + method)
+
+    def answer_asleep(self, msg, method):
+        capability, flag = ASLEEP[method]
+        declared = self.cache["initialize"].get("capabilities", {}).get(capability)
+        if declared is None or (flag and not declared.get(flag)):
+            reply = {"error": {"code": -32601, "message": "Method not found"}}
+        elif method == "completion/complete":
+            # The cost: no completions until something wakes the server.
+            reply = {"result": {"completion": {"values": [], "hasMore": False}}}
+        else:
+            reply = {"result": {}}
+        self.send_client({"jsonrpc": "2.0", "id": msg["id"], **reply})
 
     def pump_child(self, child):
         for line in child.stdout:
@@ -258,6 +288,13 @@ class Lazy:
 
     def handle(self, msg):
         method = msg.get("method")
+        params = msg.get("params") or {}
+        if method == "logging/setLevel":
+            self.log_level = params.get("level")
+        elif method == "resources/subscribe":
+            self.subscribed[params.get("uri")] = True
+        elif method == "resources/unsubscribe":
+            self.subscribed.pop(params.get("uri"), None)
         if method == "initialize":
             self.client_init = msg.get("params", {})
             if self.cache is None:
@@ -275,11 +312,13 @@ class Lazy:
         elif method == "tools/list" and self.cache is not None:
             self.send_client({"jsonrpc": "2.0", "id": msg["id"], "result": self.cache["tools"]})
         elif (method in LISTS and self.cache is not None and method in self.cache["lists"]
-              and "cursor" not in (msg.get("params") or {})):
+              and "cursor" not in params):
             # A cursor asks for a later page, which only the server has.
             self.send_client({"jsonrpc": "2.0", "id": msg["id"], **self.cache["lists"][method]})
         elif method == "ping":
             self.send_client({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+        elif method in ASLEEP and "id" in msg and self.child is None and self.cache is not None:
+            self.answer_asleep(msg, method)
         elif method and method.startswith("notifications/") and self.child is None:
             pass
         elif self.client_init is None:
@@ -352,10 +391,13 @@ unwrap edit Claude Code's user servers through `claude mcp`."""
 
 # Clients whose config mcp-nap edits itself: where the file is and how to pick up a
 # change.
+# Cursor 3.29 starts a new copy of an edited server at once but leaves the old copy, and
+# the one a second window runs, on the old command until a toggle or quit.
 CLIENTS = {
     "cursor": (os.path.join("~", ".cursor", "mcp.json"),
-               "Cursor reloads mcp.json by itself. If a server still runs the old command, "
-               "toggle it off and on in Cursor Settings > Tools & MCP."),
+               "Cursor starts the new command by itself, but copies already running keep "
+               "the old one: toggle each changed server off and on in Cursor Settings > "
+               "Tools & MCP, or quit and reopen Cursor."),
 }
 
 

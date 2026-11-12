@@ -21,23 +21,31 @@ LIST_CHANGED = "notifications/tools/list_changed"
 
 # The tool list is read from argv[1] at startup, so rewriting that file between
 # sessions is a rebuild that keeps the command identical. argv[2], when given, holds
-# resources and prompts, and the server then declares both. Each start appends a line to
-# starts.log beside it; that file is not in the command, so it never expires the cache.
-# Like a node server it speaks raw UTF-8 whatever the locale.
+# resources and prompts, and the server then declares both, with subscribe, plus logging
+# and completions. Each start appends a line to starts.log beside it and its pid, then every
+# request it gets, to received.log; neither file is in the command, so neither expires the
+# cache. Like a node server it speaks raw UTF-8 whatever the locale.
 STAND_IN = r"""
 import json, os, sys
 sys.stdin.reconfigure(encoding="utf-8")
 sys.stdout.reconfigure(encoding="utf-8")
 tools = json.load(open(sys.argv[1]))
 lists = json.load(open(sys.argv[2])) if len(sys.argv) > 2 else None
-with open(os.path.join(os.path.dirname(sys.argv[1]), "starts.log"), "a") as log:
+here = os.path.dirname(sys.argv[1])
+with open(os.path.join(here, "starts.log"), "a") as log:
     log.write("start\n")
+received = open(os.path.join(here, "received.log"), "a")
+received.write(json.dumps({"start": os.getpid()}) + "\n")
+received.flush()
 for line in sys.stdin:
     msg = json.loads(line)
     if "id" not in msg:
         continue
+    received.write(json.dumps({"method": msg["method"], "params": msg.get("params")}) + "\n")
+    received.flush()
     if msg["method"] == "initialize":
-        caps = {"tools": {}, "resources": {}, "prompts": {}} if lists else {"tools": {}}
+        caps = ({"tools": {}, "resources": {"subscribe": True}, "prompts": {}, "logging": {},
+                 "completions": {}} if lists else {"tools": {}})
         result = {"protocolVersion": "2025-06-18", "capabilities": caps,
                   "serverInfo": {"name": "stand-in", "version": "0"}}
     elif msg["method"] == "tools/list":
@@ -48,6 +56,10 @@ for line in sys.stdin:
         result = {"resourceTemplates": []}
     elif msg["method"] == "prompts/list":
         result = {"prompts": lists["prompts"]}
+    elif msg["method"] in ("logging/setLevel", "resources/subscribe", "resources/unsubscribe"):
+        result = {}
+    elif msg["method"] == "completion/complete":
+        result = {"completion": {"values": ["from-server"], "hasMore": False}}
     else:
         result = {"content": [{"type": "text", "text": "called " + msg["params"]["arguments"]["to"]}]}
     print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}, ensure_ascii=False),
@@ -106,14 +118,17 @@ class Session:
         self.proc.stdin.write(json.dumps(msg, ensure_ascii=False) + "\n")
         self.proc.stdin.flush()
 
-    def request(self, method, params=None):
+    def reply(self, method, params=None):
         self.last_id += 1
         self.send({"jsonrpc": "2.0", "id": self.last_id, "method": method, "params": params or {}})
         while True:
             msg = self.inbox.get(timeout=15)
             if msg.get("id") == self.last_id and "method" not in msg:
-                return msg["result"]
+                return msg
             self.notes.append(msg)
+
+    def request(self, method, params=None):
+        return self.reply(method, params)["result"]
 
     def tool_schema(self, name):
         tools = self.request("tools/list")["tools"]
@@ -180,6 +195,18 @@ class CachedToolList(unittest.TestCase):
     def starts(self):
         with open(os.path.join(self.home, "starts.log")) as log:
             return len(log.readlines())
+
+    def received(self):
+        """The requests each start of the server got, one list per start."""
+        runs = []
+        with open(os.path.join(self.home, "received.log")) as log:
+            for line in log:
+                msg = json.loads(line)
+                if "start" in msg:
+                    runs.append([])
+                else:
+                    runs[-1].append((msg["method"], msg["params"]))
+        return runs
 
     def test_initialize_declares_list_changed_when_cached_server_did_not(self):
         self.ship(DRAFT_V1)
@@ -285,6 +312,84 @@ class CachedToolList(unittest.TestCase):
         session = self.open()
         session.request("resources/list", {"cursor": "page-2"})
         self.assertEqual(self.starts(), 2)
+
+    def test_sleeping_server_takes_subscribe_log_level_and_completion_without_starting(self):
+        # Cursor subscribes on every connect and VS Code sets the log level on every start.
+        self.first_run_with_lists()
+        session = self.open()
+        self.assertEqual(session.request("logging/setLevel", {"level": "info"}), {})
+        self.assertEqual(session.request("resources/subscribe", {"uri": "file:///readme.md"}), {})
+        self.assertEqual(session.request("resources/unsubscribe", {"uri": "file:///readme.md"}), {})
+        complete = session.request("completion/complete", {
+            "ref": {"type": "ref/prompt", "name": "review"},
+            "argument": {"name": "file", "value": "re"}})
+        self.assertEqual(complete, {"completion": {"values": [], "hasMore": False}})
+        self.assertEqual(self.starts(), 1)
+
+    def test_server_started_by_a_call_gets_the_log_level_and_subscriptions_first(self):
+        self.first_run_with_lists()
+        session = self.open()
+        session.request("logging/setLevel", {"level": "info"})
+        session.request("logging/setLevel", {"level": "debug"})
+        session.request("resources/subscribe", {"uri": "file:///readme.md"})
+        session.request("resources/subscribe", {"uri": "file:///changelog.md"})
+        session.request("resources/unsubscribe", {"uri": "file:///changelog.md"})
+        session.call("createDraft")
+        methods = [m for m, _ in self.received()[1]]
+        self.assertEqual(methods.count("logging/setLevel"), 1)
+        self.assertEqual(methods.count("resources/subscribe"), 1)
+        self.assertNotIn("resources/unsubscribe", methods)
+        self.assertLess(methods.index("resources/subscribe"), methods.index("tools/call"))
+        replayed = dict(self.received()[1])
+        self.assertEqual(replayed["logging/setLevel"], {"level": "debug"})
+        self.assertEqual(replayed["resources/subscribe"], {"uri": "file:///readme.md"})
+        # The server's replies to the replay are mcp-nap's, not the client's.
+        self.assertEqual([m for m in session.notes if "method" not in m], [])
+
+    def test_awake_server_gets_them_itself_and_a_restart_after_idle_replays_them(self):
+        self.first_run_with_lists()
+        session = self.open(opts=["--idle", "1"])
+        session.call("createDraft")
+        session.request("resources/subscribe", {"uri": "file:///readme.md"})
+        complete = session.request("completion/complete", {
+            "ref": {"type": "ref/prompt", "name": "review"},
+            "argument": {"name": "file", "value": "re"}})
+        self.assertEqual(complete["completion"]["values"], ["from-server"])
+        time.sleep(3.5)
+        session.call("createDraft")
+        runs = self.received()
+        self.assertEqual(len(runs), 3)
+        self.assertIn(("resources/subscribe", {"uri": "file:///readme.md"}), runs[1])
+        self.assertIn(("resources/subscribe", {"uri": "file:///readme.md"}), runs[2])
+
+    def test_sleeping_server_that_never_declared_them_answers_method_not_found(self):
+        self.ship(DRAFT_V1)
+        self.first_run()
+        session = self.open()
+        for method, params in (("logging/setLevel", {"level": "info"}),
+                               ("resources/subscribe", {"uri": "file:///readme.md"}),
+                               ("completion/complete", {})):
+            self.assertEqual(session.reply(method, params)["error"]["code"], -32601)
+        self.assertEqual(self.starts(), 1)
+
+    @unittest.skipIf(sys.platform == "win32", "no SIGKILL")
+    def test_server_exits_when_the_wrapper_is_killed(self):
+        # cursor-agent -p ends a session by SIGKILL of the wrapper's pid alone, so the
+        # server learns of it only from stdin EOF.
+        self.ship(DRAFT_V1)
+        session = self.open()
+        session.call("createDraft")
+        pid = json.loads(open(os.path.join(self.home, "received.log")).readline())["start"]
+        session.proc.kill()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.1)
+        os.kill(pid, 9)
+        self.fail("server %d outlived the wrapper" % pid)
 
 
 class IdleStop(unittest.TestCase):
