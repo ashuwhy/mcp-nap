@@ -389,22 +389,37 @@ def kill(proc):
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-USAGE = """usage: mcp-nap wrap [NAME...] [--idle SECONDS] [--client cursor]
-       mcp-nap unwrap [NAME...] [--client cursor]
+USAGE = """usage: mcp-nap wrap [NAME...] [--idle SECONDS] [--client cursor|vscode]
+       mcp-nap unwrap [NAME...] [--client cursor|vscode]
        mcp-nap <name> [--idle SECONDS] [--reauth ARG] -- <command> [args...]
 
 --idle defaults to 600 seconds; 0 never stops the server. Without --client, wrap and
 unwrap edit Claude Code's user servers through `claude mcp`."""
 
-# Clients whose config mcp-nap edits itself: where the file is and how to pick up a
-# change.
+if sys.platform == "darwin":
+    VSCODE_USER = os.path.join("~", "Library", "Application Support", "Code", "User")
+elif os.name == "nt":
+    VSCODE_USER = os.path.join(os.environ.get("APPDATA") or os.path.join("~", "AppData", "Roaming"),
+                               "Code", "User")
+else:
+    VSCODE_USER = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join("~", ".config"),
+                               "Code", "User")
+
+# Clients whose config mcp-nap edits itself: where the file is, the key that holds the
+# servers, and how to pick up a change.
 # Cursor 3.29 starts a new copy of an edited server at once but leaves the old copy, and
 # the one a second window runs, on the old command until a toggle or quit.
+# VS Code 1.129 chat reads the default profile's mcp.json, not ~/.copilot/mcp-config.json.
+# In 1.146 the Copilot agent host behind chat sees an edit on the next message, drops the
+# session and starts every server again on the new command.
 CLIENTS = {
-    "cursor": (os.path.join("~", ".cursor", "mcp.json"),
+    "cursor": (os.path.join("~", ".cursor", "mcp.json"), "mcpServers",
                "Cursor starts the new command by itself, but copies already running keep "
                "the old one: toggle each changed server off and on in Cursor Settings > "
                "Tools & MCP, or quit and reopen Cursor."),
+    "vscode": (os.path.join(VSCODE_USER, "mcp.json"), "servers",
+               "VS Code picks up the new command in each chat the next time you send a "
+               "message in it, or quit and reopen VS Code."),
 }
 
 
@@ -480,12 +495,12 @@ def unwrap_entry(entry, start, backups):
     return unwrapped
 
 
-def saved_entries(path, name):
+def saved_entries(path, key, name):
     found = []
     for backup in sorted(glob.glob(path + ".mcp-nap-*"), reverse=True):
         try:
             with open(backup, encoding="utf-8") as f:
-                found.append(json.load(f)["mcpServers"][name])
+                found.append(json.load(f)[key][name])
         except (OSError, ValueError, KeyError):
             pass
     return found
@@ -532,8 +547,10 @@ def rewrite(command, argv):
         argv = argv[:at] + argv[at + 2:]
         if client not in CLIENTS:
             sys.exit("mcp-nap: --client takes " + ", ".join(CLIENTS))
+    key = "mcpServers"
     if client:
         path = os.path.expanduser(CLIENTS[client][0])
+        key = CLIENTS[client][1]
         try:
             with open(path, encoding="utf-8", newline="") as f:
                 text = f.read()
@@ -541,10 +558,11 @@ def rewrite(command, argv):
         except FileNotFoundError:
             sys.exit("mcp-nap: no %s config at %s" % (client, path))
         except ValueError as err:
-            sys.exit("mcp-nap: left %s as it is: not plain JSON (%s)" % (path, err))
+            sys.exit("mcp-nap: left %s as it is: not plain JSON, and any comments or "
+                     "trailing commas would be lost on the way back out (%s)" % (path, err))
         if not isinstance(config, dict):
             sys.exit("mcp-nap: left %s as it is: not a JSON object" % path)
-        servers = config.get("mcpServers", {})
+        servers = config.get(key, {})
     else:
         path = config_path()
         with open(path, encoding="utf-8") as f:
@@ -560,13 +578,19 @@ def rewrite(command, argv):
         if not is_stdio(entry):
             print("left %s alone: %s server" % (name, entry.get("type", "url")))
             continue
+        if command == "wrap" and entry.get("sandboxEnabled"):
+            # VS Code's sandbox lets a server write only its allowWrite paths, ~/.npm and
+            # its cwd, so mcp-nap inside it could not write its cache.
+            print("left %s alone: sandboxed, and the sandbox would not let mcp-nap write "
+                  "its cache" % name)
+            continue
         tool, start = runner(entry)
         if command == "wrap" and tool:
             print("left %s alone: already runs through %s" % (name, tool))
         elif command == "wrap":
             changed[name] = wrap_entry(name, entry, idle)
         elif tool == "mcp-nap":
-            changed[name] = unwrap_entry(entry, start, saved_entries(path, name))
+            changed[name] = unwrap_entry(entry, start, saved_entries(path, key, name))
         elif argv:
             print("left %s alone: not run by mcp-nap" % name)
     if not changed:
@@ -583,7 +607,7 @@ def rewrite(command, argv):
         if not exact:
             print("note: %s was laid out by hand, so it was reformatted; the backup has it "
                   "as it was." % path)
-        print(CLIENTS[client][1])
+        print(CLIENTS[client][2])
         return
     # remove + add-json moves a server to the end, so re-adding every stdio server from
     # the first change on keeps the order. http and sse servers are never removed:

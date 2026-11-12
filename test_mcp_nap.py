@@ -921,5 +921,131 @@ class CursorWrap(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.home, ".cursor")))
 
 
+# The shape VS Code writes: tabs, a `servers` key, `inputs` after it, `${input:}` in env.
+VSCODE_CONFIG = {
+    "servers": {
+        "files": {"type": "stdio", "command": "npx", "args": ["-y", "@scope/files", "/tmp"],
+                  "env": {"TOKEN": "${input:files-token}"}, "envFile": "${workspaceFolder}/.env"},
+        "remote": {"type": "http", "url": "https://mcp.example.com/mcp"},
+        "bare": {"type": "stdio", "command": "/usr/local/bin/notes-mcp", "sandboxEnabled": False},
+        "boxed": {"type": "stdio", "command": "npx", "args": ["-y", "@scope/notes"],
+                  "sandboxEnabled": True, "sandbox": {"filesystem": {"allowWrite": ["~/notes ü"]}}},
+    },
+    "inputs": [{"type": "promptString", "id": "files-token", "description": "Token",
+                "password": True}],
+}
+
+
+class VSCodeWrap(unittest.TestCase):
+    nap = WrapUnwrap.nap
+    claude_calls = WrapUnwrap.claude_calls
+
+    def setUp(self):
+        WrapUnwrap.setUp(self)
+        if sys.platform == "darwin":
+            user = os.path.join(self.home, "Library", "Application Support")
+        elif os.name == "nt":
+            user = self.env["APPDATA"] = os.path.join(self.home, "Roaming-elsewhere")
+        else:
+            user = self.env["XDG_CONFIG_HOME"] = os.path.join(self.home, "config-elsewhere")
+        self.vscode = os.path.join(user, "Code", "User", "mcp.json")
+
+    def write_vscode(self, text):
+        os.makedirs(os.path.dirname(self.vscode), exist_ok=True)
+        with open(self.vscode, "wb") as f:
+            f.write(text.encode("utf-8"))
+        return text.encode("utf-8")
+
+    def vscode_bytes(self):
+        with open(self.vscode, "rb") as f:
+            return f.read()
+
+    def vscode_config(self):
+        return json.loads(self.vscode_bytes().decode("utf-8"))
+
+    def vscode_dir(self):
+        return sorted(os.listdir(os.path.dirname(self.vscode)))
+
+    def test_wrap_edits_the_default_profile_servers_and_nothing_else(self):
+        self.write_vscode(json.dumps(VSCODE_CONFIG, indent="\t", ensure_ascii=False))
+        cursor = CursorWrap.write_cursor(self, json.dumps({"mcpServers": CURSOR_SERVERS}))
+        run = self.nap("wrap", "--client", "vscode")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        config = self.vscode_config()
+        self.assertEqual(list(config), ["servers", "inputs"])
+        self.assertEqual(config["inputs"], VSCODE_CONFIG["inputs"])
+        servers = config["servers"]
+        self.assertEqual(list(servers), ["files", "remote", "bare", "boxed"])
+        self.assertEqual(servers["remote"], VSCODE_CONFIG["servers"]["remote"])
+        # The sandbox would stop mcp-nap writing its cache, so the server would fail.
+        self.assertEqual(servers["boxed"], VSCODE_CONFIG["servers"]["boxed"])
+        self.assertIn("left boxed alone: sandboxed", run.stdout)
+        files = servers["files"]
+        self.assertEqual(list(files), ["type", "command", "args", "env", "envFile"])
+        self.assertEqual(files["args"][files["args"].index("--") - 1], "files")
+        self.assertEqual(files["args"][files["args"].index("--") + 1:],
+                         ["npx", "-y", "@scope/files", "/tmp"])
+        self.assertEqual(files["env"], {"TOKEN": "${input:files-token}"})
+        bare = servers["bare"]
+        self.assertEqual(bare["args"][bare["args"].index("--") + 1:], ["/usr/local/bin/notes-mcp"])
+        self.assertIn("remote", run.stdout)
+        self.assertIn("VS Code", run.stdout)
+        self.assertEqual(self.claude_calls(), [])
+        self.assertFalse(os.path.exists(self.config))
+        self.assertEqual(CursorWrap.cursor_bytes(self), cursor)
+        self.assertEqual(len(self.vscode_dir()), 2)
+
+    def test_wrap_then_unwrap_gives_back_the_same_bytes(self):
+        layouts = {
+            "tabs": json.dumps(VSCODE_CONFIG, indent="\t", ensure_ascii=False),
+            "2 spaces, newline": json.dumps(VSCODE_CONFIG, indent=2, ensure_ascii=False) + "\n",
+        }
+        for label, text in layouts.items():
+            with self.subTest(label):
+                before = self.write_vscode(text)
+                for name in self.vscode_dir():
+                    if name != "mcp.json":
+                        os.remove(os.path.join(os.path.dirname(self.vscode), name))
+                self.assertEqual(self.nap("wrap", "--client", "vscode").returncode, 0)
+                self.assertNotEqual(self.vscode_bytes(), before)
+                run = self.nap("unwrap", "--client", "vscode")
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(self.vscode_bytes(), before)
+
+    def test_comments_and_trailing_commas_are_refused_untouched(self):
+        server = '"files": {"type": "stdio", "command": "npx", "args": ["-y", "@scope/files"]}'
+        files = {
+            "comment": '{\n\t// mine\n\t"servers": {%s}\n}\n' % server,
+            "trailing comma": '{\n\t"servers": {%s,},\n\t"inputs": []\n}\n' % server,
+        }
+        for label, text in files.items():
+            with self.subTest(label):
+                before = self.write_vscode(text)
+                for command in ("wrap", "unwrap"):
+                    run = self.nap(command, "--client", "vscode")
+                    self.assertNotEqual(run.returncode, 0)
+                    self.assertIn("mcp.json", run.stderr)
+                    self.assertIn("comments", run.stderr)
+                    self.assertNotIn("Traceback", run.stderr)
+                    self.assertEqual(self.vscode_bytes(), before)
+                    self.assertEqual(self.vscode_dir(), ["mcp.json"])
+
+    def test_no_vscode_config_names_the_path_and_creates_nothing(self):
+        run = self.nap("wrap", "--client", "vscode")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn(os.path.join("Code", "User", "mcp.json"), run.stderr)
+        self.assertNotIn("Traceback", run.stderr)
+        self.assertFalse(os.path.exists(os.path.dirname(self.vscode)))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "XDG_CONFIG_HOME is Linux only")
+    def test_linux_without_xdg_config_home_uses_dot_config(self):
+        del self.env["XDG_CONFIG_HOME"]
+        self.vscode = os.path.join(self.home, ".config", "Code", "User", "mcp.json")
+        self.write_vscode(json.dumps(VSCODE_CONFIG, indent="\t"))
+        run = self.nap("wrap", "--client", "vscode")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("--", self.vscode_config()["servers"]["files"]["args"])
+
+
 if __name__ == "__main__":
     unittest.main()
