@@ -598,5 +598,197 @@ class WrapUnwrap(unittest.TestCase):
         self.assertEqual(reply["result"]["content"][0]["text"], "called a@example.com")
 
 
+# ~/.cursor/mcp.json as Cursor 3.29.9 reads it: mcpServers only, url servers beside stdio
+# ones, envFile and cwd allowed. Cursor never writes the file itself, so whatever layout
+# the user saved is what has to come back.
+CURSOR_SERVERS = {
+    "files": {"command": "npx", "args": ["-y", "@scope/files", "/tmp"],
+              "cwd": "/tmp/proj", "envFile": "${workspaceFolder}/.env"},
+    "remote": {"url": "https://mcp.example.com/mcp", "headers": {"X-Team": "ü"}},
+    "bare": {"command": "/usr/local/bin/notes-mcp", "env": {"NOTES": "~/notes ü 日本"},
+             "autoApprove": ["search"]},
+    "typed": {"type": "stdio", "command": "uvx", "args": ["notes-mcp"]},
+}
+
+
+class CursorWrap(unittest.TestCase):
+    setUp = WrapUnwrap.setUp
+    nap = WrapUnwrap.nap
+    claude_calls = WrapUnwrap.claude_calls
+
+    def write_cursor(self, text, mode=0o600):
+        self.cursor = os.path.join(self.home, ".cursor", "mcp.json")
+        os.makedirs(os.path.dirname(self.cursor), exist_ok=True)
+        with open(self.cursor, "wb") as f:
+            f.write(text.encode("utf-8"))
+        os.chmod(self.cursor, mode)
+        return text.encode("utf-8")
+
+    def cursor_bytes(self):
+        with open(self.cursor, "rb") as f:
+            return f.read()
+
+    def cursor_servers(self):
+        return json.loads(self.cursor_bytes().decode("utf-8"))["mcpServers"]
+
+    def cursor_backups(self):
+        return [n for n in os.listdir(os.path.dirname(self.cursor))
+                if n.startswith("mcp.json.mcp-nap-")]
+
+    def test_wrap_edits_cursor_config_in_place_and_leaves_claude_alone(self):
+        self.write_cursor(json.dumps({"mcpServers": CURSOR_SERVERS}, indent=2,
+                                     ensure_ascii=False))
+        run = self.nap("wrap", "--client", "cursor")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        servers = self.cursor_servers()
+        self.assertEqual(list(servers), ["files", "remote", "bare", "typed"])
+        self.assertEqual(servers["remote"], CURSOR_SERVERS["remote"])
+        files = servers["files"]
+        self.assertEqual(list(files), ["command", "args", "cwd", "envFile"])
+        self.assertEqual(files["args"][files["args"].index("--") - 1], "files")
+        self.assertEqual(files["args"][files["args"].index("--") + 1:],
+                         ["npx", "-y", "@scope/files", "/tmp"])
+        self.assertEqual(files["envFile"], "${workspaceFolder}/.env")
+        bare = servers["bare"]
+        self.assertEqual(bare["args"][bare["args"].index("--") + 1:], ["/usr/local/bin/notes-mcp"])
+        self.assertEqual(bare["autoApprove"], ["search"])
+        self.assertEqual(bare["env"], {"NOTES": "~/notes ü 日本"})
+        self.assertEqual(servers["typed"]["type"], "stdio")
+        self.assertIn("remote", run.stdout)
+        self.assertEqual(self.claude_calls(), [])
+        self.assertFalse(os.path.exists(self.config))
+        self.assertEqual(len(self.cursor_backups()), 1)
+
+    def test_wrap_then_unwrap_gives_back_the_same_bytes(self):
+        before = self.write_cursor(json.dumps({"mcpServers": CURSOR_SERVERS}, indent=2,
+                                              ensure_ascii=False))
+        self.assertEqual(self.nap("wrap", "--client", "cursor").returncode, 0)
+        self.assertNotEqual(self.cursor_bytes(), before)
+        run = self.nap("unwrap", "--client", "cursor")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(self.cursor_bytes(), before)
+
+    def test_every_saved_layout_survives_the_round_trip(self):
+        config = {"mcpServers": CURSOR_SERVERS}
+        layouts = {
+            "2 spaces, newline": json.dumps(config, indent=2, ensure_ascii=False) + "\n",
+            "4 spaces": json.dumps(config, indent=4, ensure_ascii=False),
+            "4 spaces, newline": json.dumps(config, indent=4, ensure_ascii=False) + "\n",
+            "tabs": json.dumps(config, indent="\t", ensure_ascii=False),
+            "tabs, newline": json.dumps(config, indent="\t", ensure_ascii=False) + "\n",
+            "escaped non-ASCII": json.dumps(config, indent=2) + "\n",
+            "windows line ends": json.dumps(config, indent=2, ensure_ascii=False)
+            .replace("\n", "\r\n") + "\r\n",
+        }
+        for label, text in layouts.items():
+            with self.subTest(label):
+                before = self.write_cursor(text)
+                for backup in self.cursor_backups():
+                    os.remove(os.path.join(os.path.dirname(self.cursor), backup))
+                run = self.nap("wrap", "--client", "cursor")
+                self.assertEqual(run.returncode, 0, run.stderr)
+                wrapped = self.cursor_bytes()
+                self.assertNotEqual(wrapped, before)
+                indent = [line[:len(line) - len(line.lstrip())]
+                          for line in (wrapped.splitlines()[1], before.splitlines()[1])]
+                self.assertEqual(indent[0], indent[1])
+                self.assertEqual(wrapped[-2:] == b"\r\n", before[-2:] == b"\r\n")
+                self.assertEqual(wrapped[-1:] == b"\n", before[-1:] == b"\n")
+                self.assertEqual(b"\\u" in wrapped, b"\\u" in before)
+                run = self.nap("unwrap", "--client", "cursor")
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(self.cursor_bytes(), before)
+
+    def test_a_file_that_is_not_plain_json_is_refused_untouched(self):
+        server = '"files": {"command": "npx", "args": ["-y", "@scope/files"]}'
+        files = {
+            "comment": '{\n  // mine\n  "mcpServers": {%s}\n}\n' % server,
+            "trailing comma": '{\n  "mcpServers": {%s,}\n}\n' % server,
+            "empty": "",
+            "not an object": "[]\n",
+        }
+        for label, text in files.items():
+            with self.subTest(label):
+                before = self.write_cursor(text)
+                for command in ("wrap", "unwrap"):
+                    run = self.nap(command, "--client", "cursor")
+                    self.assertNotEqual(run.returncode, 0)
+                    self.assertIn("mcp.json", run.stderr)
+                    self.assertNotIn("Traceback", run.stderr)
+                    self.assertEqual(self.cursor_bytes(), before)
+                    self.assertEqual(os.listdir(os.path.dirname(self.cursor)), ["mcp.json"])
+
+    def test_hand_formatted_file_keeps_its_indent_and_says_it_was_reformatted(self):
+        text = ('{\n    "mcpServers": {\n'
+                '        "files": { "command": "npx", "args": ["-y", "@scope/files"] }\n'
+                '    }\n}\n')
+        self.write_cursor(text)
+        run = self.nap("wrap", "--client", "cursor")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("reformatted", run.stdout)
+        self.assertTrue(self.cursor_bytes().startswith(b'{\n    "mcpServers": {\n        "files"'))
+        self.assertTrue(self.cursor_bytes().endswith(b"}\n"))
+        run = self.nap("unwrap", "--client", "cursor")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertNotIn("reformatted", run.stdout)
+        self.assertEqual(self.cursor_servers(), json.loads(text)["mcpServers"])
+
+    def test_backup_is_the_untouched_file_and_the_mode_is_kept(self):
+        for mode in (0o600, 0o644):
+            with self.subTest(oct(mode)):
+                before = self.write_cursor(json.dumps({"mcpServers": CURSOR_SERVERS}, indent=2),
+                                           mode)
+                for backup in self.cursor_backups():
+                    os.remove(os.path.join(os.path.dirname(self.cursor), backup))
+                run = self.nap("wrap", "--client", "cursor")
+                self.assertEqual(run.returncode, 0, run.stderr)
+                [backup] = self.cursor_backups()
+                self.assertIn(backup, run.stdout)
+                with open(os.path.join(os.path.dirname(self.cursor), backup), "rb") as f:
+                    self.assertEqual(f.read(), before)
+                self.assertEqual(sorted(os.listdir(os.path.dirname(self.cursor))),
+                                 sorted(["mcp.json", backup]))
+                if os.name != "nt":
+                    self.assertEqual(os.stat(self.cursor).st_mode & 0o777, mode)
+
+    def test_named_servers_only_idle_written_and_unknown_names_refused(self):
+        before = self.write_cursor(json.dumps({"mcpServers": CURSOR_SERVERS}, indent=2))
+        run = self.nap("wrap", "files", "nope", "--client", "cursor")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("nope", run.stderr)
+        self.assertEqual(self.cursor_bytes(), before)
+        run = self.nap("wrap", "--client", "cursor", "bare", "--idle", "0")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        servers = self.cursor_servers()
+        self.assertEqual(servers["files"], CURSOR_SERVERS["files"])
+        args = servers["bare"]["args"]
+        self.assertEqual(args[args.index("--idle") + 1], "0")
+        self.assertLess(args.index("--idle"), args.index("--"))
+        self.assertIn("Cursor", run.stdout)
+
+    @unittest.skipIf(os.name == "nt", "symlinks need admin rights on Windows")
+    def test_a_symlinked_config_stays_a_symlink(self):
+        # Dotfiles repos link ~/.cursor/mcp.json to a file they track.
+        before = self.write_cursor(json.dumps({"mcpServers": CURSOR_SERVERS}, indent=2))
+        tracked = os.path.join(self.home, "dotfiles-mcp.json")
+        os.rename(self.cursor, tracked)
+        os.symlink(tracked, self.cursor)
+        run = self.nap("wrap", "--client", "cursor")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertTrue(os.path.islink(self.cursor))
+        self.assertIn("--", self.cursor_servers()["files"]["args"])
+        self.assertEqual(self.nap("unwrap", "--client", "cursor").returncode, 0)
+        self.assertTrue(os.path.islink(self.cursor))
+        with open(tracked, "rb") as f:
+            self.assertEqual(f.read(), before)
+
+    def test_no_cursor_config_says_so_and_creates_nothing(self):
+        run = self.nap("wrap", "--client", "cursor")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn(os.path.join(".cursor", "mcp.json"), run.stderr)
+        self.assertNotIn("Traceback", run.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".cursor")))
+
+
 if __name__ == "__main__":
     unittest.main()

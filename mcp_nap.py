@@ -343,11 +343,20 @@ def kill(proc):
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-USAGE = """usage: mcp-nap wrap [NAME...] [--idle SECONDS]
-       mcp-nap unwrap [NAME...]
+USAGE = """usage: mcp-nap wrap [NAME...] [--idle SECONDS] [--client cursor]
+       mcp-nap unwrap [NAME...] [--client cursor]
        mcp-nap <name> [--idle SECONDS] [--reauth ARG] -- <command> [args...]
 
---idle defaults to 600 seconds; 0 never stops the server."""
+--idle defaults to 600 seconds; 0 never stops the server. Without --client, wrap and
+unwrap edit Claude Code's user servers through `claude mcp`."""
+
+# Clients whose config mcp-nap edits itself: where the file is and how to pick up a
+# change.
+CLIENTS = {
+    "cursor": (os.path.join("~", ".cursor", "mcp.json"),
+               "Cursor reloads mcp.json by itself. If a server still runs the old command, "
+               "toggle it off and on in Cursor Settings > Tools & MCP."),
+}
 
 
 def config_path():
@@ -433,6 +442,33 @@ def saved_entries(path, name):
     return found
 
 
+def json_layout(text):
+    """How text was written: json.dumps arguments, line end, the end of the last line,
+    and whether dumping with those gives text back exactly."""
+    newline = "\r\n" if "\r\n" in text else "\n"
+    body = text.replace("\r\n", "\n")
+    end = "\n" if body.endswith("\n") else ""
+    config = json.loads(body)
+    for indent in (2, 4, "\t"):
+        for escaped in (False, True):
+            if json.dumps(config, indent=indent, ensure_ascii=escaped) + end == body:
+                return {"indent": indent, "ensure_ascii": escaped}, newline, end, True
+    first = re.search(r"\n([ \t]+)\S", body)
+    indent = 2 if not first else "\t" if first.group(1)[0] == "\t" else len(first.group(1))
+    return {"indent": indent, "ensure_ascii": False}, newline, end, False
+
+
+def replace_file(path, text):
+    # Replacing a symlink would cut it loose from the dotfiles repo it points into.
+    path = os.path.realpath(path)
+    # Not path + ".mcp-nap-...": saved_entries reads every file named like that.
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="") as f:
+        f.write(text)
+    shutil.copymode(path, tmp)
+    os.replace(tmp, path)
+
+
 def rewrite(command, argv):
     idle = None
     if "--idle" in argv:
@@ -440,18 +476,40 @@ def rewrite(command, argv):
         idle = argv[at + 1]
         int(idle)
         argv = argv[:at] + argv[at + 2:]
-    path = config_path()
-    with open(path, encoding="utf-8") as f:
-        servers = json.load(f).get("mcpServers", {})
+    client = None
+    if "--client" in argv:
+        at = argv.index("--client")
+        client = argv[at + 1]
+        argv = argv[:at] + argv[at + 2:]
+        if client not in CLIENTS:
+            sys.exit("mcp-nap: --client takes " + ", ".join(CLIENTS))
+    if client:
+        path = os.path.expanduser(CLIENTS[client][0])
+        try:
+            with open(path, encoding="utf-8", newline="") as f:
+                text = f.read()
+            config = json.loads(text)
+        except FileNotFoundError:
+            sys.exit("mcp-nap: no %s config at %s" % (client, path))
+        except ValueError as err:
+            sys.exit("mcp-nap: left %s as it is: not plain JSON (%s)" % (path, err))
+        if not isinstance(config, dict):
+            sys.exit("mcp-nap: left %s as it is: not a JSON object" % path)
+        servers = config.get("mcpServers", {})
+    else:
+        path = config_path()
+        with open(path, encoding="utf-8") as f:
+            servers = json.load(f).get("mcpServers", {})
     missing = [name for name in argv if name not in servers]
     if missing:
-        sys.exit("mcp-nap: no user-scoped MCP server named " + ", ".join(missing))
+        where = "user-scoped MCP server" if client is None else "MCP server in " + path
+        sys.exit("mcp-nap: no %s named %s" % (where, ", ".join(missing)))
     wanted = argv or list(servers)
     changed = {}
     for name in wanted:
         entry = servers[name]
         if not is_stdio(entry):
-            print("left %s alone: %s server" % (name, entry.get("type")))
+            print("left %s alone: %s server" % (name, entry.get("type", "url")))
             continue
         tool, start = runner(entry)
         if command == "wrap" and tool:
@@ -468,6 +526,16 @@ def rewrite(command, argv):
     backup = path + time.strftime(".mcp-nap-%Y%m%d-%H%M%S")
     shutil.copy2(path, backup)
     print("backup: " + backup)
+    if client:
+        servers.update(changed)
+        dumps_args, newline, end, exact = json_layout(text)
+        replace_file(path, (json.dumps(config, **dumps_args) + end).replace("\n", newline))
+        print("%sped: %s" % (command, ", ".join(changed)))
+        if not exact:
+            print("note: %s was laid out by hand, so it was reformatted; the backup has it "
+                  "as it was." % path)
+        print(CLIENTS[client][1])
+        return
     # remove + add-json moves a server to the end, so re-adding every stdio server from
     # the first change on keeps the order. http and sse servers are never removed:
     # remove also deletes their OAuth tokens.
