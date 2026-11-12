@@ -50,6 +50,7 @@ ASLEEP = {"resources/subscribe": ("resources", "subscribe"),
           "logging/setLevel": ("logging", None), "completion/complete": ("completions", None)}
 REPLAYED = ("logging/setLevel", "resources/subscribe")
 INTERNAL_IDS = (INIT_ID, TOOLS_ID) + tuple("mcp-nap-" + method for method in (*LISTS, *REPLAYED))
+CODE_SUFFIXES = (".js", ".mjs", ".cjs", ".ts", ".py", ".exe")
 __version__ = "0.1.2"
 
 LOGIN_URL = re.compile(r"https://\S+")
@@ -84,10 +85,11 @@ class Lazy:
         except (OSError, ValueError):
             self.cache = None
         # A cache from another command lists another server's tools, one older than a
-        # file the command runs predates the last build or upgrade, and one from 0.1.0
-        # has no resource or prompt lists.
+        # code file the command runs predates the last build or upgrade, and one from 0.1.0
+        # has no resource or prompt lists. Other files in argv (--db-path, a log) may be
+        # written on every run, and counting them would start the server on every connect.
         if self.cache and (self.cache.get("command") != cmd or "lists" not in self.cache or any(
-                os.path.isfile(arg) and os.path.getmtime(arg) > written for arg in cmd)):
+                is_code(arg) and os.path.getmtime(arg) > written for arg in cmd)):
             self.cache = None
 
     def send_client(self, msg):
@@ -354,6 +356,11 @@ class Lazy:
             kill(self.child)
         if self.login:
             kill(self.login)
+
+
+def is_code(path):
+    return os.path.isfile(path) and (path.endswith(CODE_SUFFIXES) or
+                                     os.name != "nt" and os.access(path, os.X_OK))
 
 
 def on_path(name):

@@ -8,6 +8,7 @@ Each test gets its own HOME and no XDG_CACHE_HOME, so the real cache is never to
 import json
 import os
 import queue
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -217,7 +218,32 @@ class CachedToolList(unittest.TestCase):
     def test_server_built_after_the_cache_lists_new_tools_from_the_start(self):
         self.ship(DRAFT_V1)
         self.first_run()
-        self.ship(DRAFT_V2, mtime=time.time() + 60)
+        self.ship(DRAFT_V2, mtime=time.time() - 3600)
+        later = time.time() + 60
+        os.utime(self.cmd[1], (later, later))
+        session = self.open()
+        self.assertIn("attachments", session.tool_schema("createDraft")["properties"])
+
+    def test_data_file_the_server_writes_does_not_expire_the_cache(self):
+        # --db-path ~/notes.db or a log file: written on every run, not a new build.
+        self.ship(DRAFT_V1)
+        self.first_run()
+        self.ship(DRAFT_V1, mtime=time.time() + 60)
+        session = self.open()
+        session.tool_schema("createDraft")
+        self.assertEqual(self.starts(), 1)
+
+    @unittest.skipIf(os.name == "nt", "no executable bit on Windows")
+    def test_executable_without_a_code_suffix_still_expires_the_cache(self):
+        binary = os.path.join(self.home, "notes-server")
+        shutil.copy(self.cmd[1], binary)
+        os.chmod(binary, 0o755)
+        self.cmd[1] = binary
+        self.ship(DRAFT_V1)
+        self.first_run()
+        self.ship(DRAFT_V2, mtime=time.time() - 3600)
+        later = time.time() + 60
+        os.utime(binary, (later, later))
         session = self.open()
         self.assertIn("attachments", session.tool_schema("createDraft")["properties"])
 
