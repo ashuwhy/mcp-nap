@@ -285,6 +285,20 @@ class CachedToolList(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(xdg, "mcp-nap", "stand-in.json")))
         self.assertFalse(os.path.exists(os.path.join(self.home, ".cache")))
 
+    @unittest.skipIf(os.name == "nt", "POSIX modes")
+    def test_cache_is_readable_by_the_owner_only(self):
+        # The cached command can carry a token, like --github-api-key. 0.1.x made the
+        # folder 0755 and the files 0644.
+        cache_dir = os.path.join(self.home, ".cache", "mcp-nap")
+        os.makedirs(cache_dir)
+        os.chmod(cache_dir, 0o755)
+        self.ship(DRAFT_V1)
+        self.first_run()
+        self.assertEqual(os.stat(cache_dir).st_mode & 0o777, 0o700)
+        self.assertEqual(os.listdir(cache_dir), ["stand-in.json"])
+        cache = os.path.join(cache_dir, "stand-in.json")
+        self.assertEqual(os.stat(cache).st_mode & 0o777, 0o600)
+
     def test_resource_and_prompt_lists_come_from_the_cache(self):
         self.first_run_with_lists()
         session = self.open()
@@ -881,6 +895,23 @@ class CursorWrap(unittest.TestCase):
                                  sorted(["mcp.json", backup]))
                 if os.name != "nt":
                     self.assertEqual(os.stat(self.cursor).st_mode & 0o777, mode)
+
+    @unittest.skipIf(os.name == "nt", "symlinks need admin on Windows")
+    def test_link_planted_at_the_old_temp_name_is_not_written_through(self):
+        self.write_cursor(json.dumps({"mcpServers": CURSOR_SERVERS}, indent=2))
+        elsewhere = os.path.join(self.home, "elsewhere.json")
+        with open(elsewhere, "w") as f:
+            f.write("{}")
+        os.chmod(elsewhere, 0o644)
+        os.symlink(elsewhere, self.cursor + ".tmp")
+        run = self.nap("wrap", "--client", "cursor")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        with open(elsewhere) as f:
+            self.assertEqual(f.read(), "{}")
+        self.assertFalse(os.path.islink(self.cursor))
+        self.assertEqual(os.stat(self.cursor).st_mode & 0o777, 0o600)
+        files = self.cursor_servers()["files"]
+        self.assertEqual(files["args"][files["args"].index("--") - 1], "files")
 
     def test_named_servers_only_idle_written_and_unknown_names_refused(self):
         before = self.write_cursor(json.dumps({"mcpServers": CURSOR_SERVERS}, indent=2))

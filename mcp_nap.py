@@ -33,6 +33,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -149,10 +150,9 @@ class Lazy:
             self.cache = {"command": self.cmd, "initialize": init["result"], "tools": tools["result"],
                           "lists": lists}
             os.makedirs(CACHE_DIR, exist_ok=True)
-            tmp = self.cache_path + ".tmp"
-            with open(tmp, "w") as f:
-                json.dump(self.cache, f)
-            os.replace(tmp, self.cache_path)
+            # The command can carry a token. 0.1.x left this folder 0755.
+            os.chmod(CACHE_DIR, 0o700)
+            replace_file(self.cache_path, json.dumps(self.cache), 0o600)
             if not served:
                 return
             if served["tools"] != self.cache["tools"]:
@@ -522,15 +522,22 @@ def json_layout(text):
     return {"indent": indent, "ensure_ascii": False}, newline, end, False
 
 
-def replace_file(path, text):
+def replace_file(path, text, mode):
     # Replacing a symlink would cut it loose from the dotfiles repo it points into.
     path = os.path.realpath(path)
+    # mkstemp: created 0600 under a fresh name, so the text, tokens and all, is never
+    # readable by others and a link planted at a fixed name is never written through.
     # Not path + ".mcp-nap-...": saved_entries reads every file named like that.
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8", newline="") as f:
-        f.write(text)
-    shutil.copymode(path, tmp)
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=os.path.basename(path) + ".",
+                               suffix=".tmp")
+    try:
+        with open(fd, "w", encoding="utf-8", newline="") as f:
+            os.chmod(tmp, mode)
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        os.remove(tmp)
+        raise
 
 
 def rewrite(command, argv):
@@ -602,7 +609,8 @@ def rewrite(command, argv):
     if client:
         servers.update(changed)
         dumps_args, newline, end, exact = json_layout(text)
-        replace_file(path, (json.dumps(config, **dumps_args) + end).replace("\n", newline))
+        replace_file(path, (json.dumps(config, **dumps_args) + end).replace("\n", newline),
+                     os.stat(path).st_mode)
         print("%sped: %s" % (command, ", ".join(changed)))
         if not exact:
             print("note: %s was laid out by hand, so it was reformatted; the backup has it "
