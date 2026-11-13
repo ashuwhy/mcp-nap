@@ -21,6 +21,27 @@ uvx mcp-nap wrap
 
 That works, but uvx stays running as the parent of every wrapped server, so each one costs about 56 MB instead of 22 MB. With four servers that is 223 MB per session instead of 89 MB. It also writes `uvx mcp-nap` into the config with no version, so which release runs is up to uv's cache at each start. Install it with `uv tool install` (or `pipx install mcp-nap`) once you keep it.
 
+## Let your agent set it up
+
+Paste this to Claude Code, Cursor, VS Code chat or any agent that can run commands on your machine:
+
+```text
+Set up mcp-nap (https://github.com/ashuwhy/mcp-nap) so my stdio MCP servers sleep until a tool is called.
+
+1. If `uv --version` fails, install uv the way https://docs.astral.sh/uv/getting-started/installation/ says. Run `uv tool install mcp-nap`, then `mcp-nap --help`. If mcp-nap is not found, run `uv tool update-shell` and use a new shell.
+2. Check which of these I use and list the stdio servers (entries with a "command") in each. Read the files only; never print env values or headers, they often hold API keys.
+   - Claude Code: `claude` is on PATH; top-level "mcpServers" in ~/.claude.json
+   - Cursor: "mcpServers" in ~/.cursor/mcp.json
+   - VS Code: "servers" in ~/Library/Application Support/Code/User/mcp.json (macOS), %APPDATA%\Code\User\mcp.json (Windows) or ~/.config/Code/User/mcp.json (Linux)
+3. Show me the list and ask which to wrap. Flag servers that keep state between calls (Playwright and other browser servers) and suggest --idle 0 for them.
+4. Wrap with mcp-nap only, never by editing a config yourself:
+   Claude Code: mcp-nap wrap NAME...
+   Cursor:      mcp-nap wrap NAME... --client cursor
+   VS Code:     mcp-nap wrap NAME... --client vscode
+   Wrap the stateful ones in a separate run with --idle 0 added.
+5. Tell me what each run printed (backup path, any note, the restart step), and that `mcp-nap unwrap` with the same --client undoes it.
+```
+
 ## Clients
 
 Checked against Claude Code 2.1, Cursor 3.29 and VS Code 1.146 on macOS. All three change how they run servers often.
@@ -167,7 +188,7 @@ They are left alone in every client. For Claude Code, mcp-nap edits the config t
 
 - macOS, Linux and Windows. The tables above are from macOS. On Linux (a Debian container, node 22, Python 3.11) the tests pass and one `bench/measure.py --sessions 1 --reps 1` run gave 841 MB bare against 42 MB with `uv tool install`.
 - On Windows 11 (arm64, Python 3.9 and 3.13, node 22) the tests pass, and a wrapped `npx` filesystem server starts on the first tool call and leaves no `cmd.exe` or `node.exe` behind after the idle stop, after the session closes, or after the wrapper is killed. Not yet tried there: `wrap` against a real Claude Code install, and Claude Code starting the `mcp-nap` console script. If `claude` is npm's `claude.cmd`, cmd.exe may expand a `%NAME%` inside an env value as `wrap` passes it through.
-- `--client cursor` and `--client vscode` were run against the real apps on macOS only. Their tests pass on Linux too; they have not been run on Windows yet.
+- `--client cursor` and `--client vscode` were run against the real apps on macOS only. Their tests pass on Linux and Windows too.
 - Stdio servers only.
 - Without `--client`, `wrap` needs the `claude` CLI on PATH.
 - Without `--client`, `wrap` and `unwrap` pass each server's entry, env values included, to `claude mcp add-json` as a command-line argument. For about a second per server, another user on the same machine can read it in `ps`.
