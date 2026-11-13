@@ -898,6 +898,32 @@ class CursorWrap(unittest.TestCase):
                 if os.name != "nt":
                     self.assertEqual(os.stat(self.cursor).st_mode & 0o777, mode)
 
+    def test_wrap_never_writes_over_an_earlier_backup(self):
+        # An agent runs `wrap bare` and `wrap typed --idle 0` inside one second, so both
+        # get the same timestamp. Files at the next few names make that certain here.
+        before = self.write_cursor(json.dumps({"mcpServers": CURSOR_SERVERS}, indent=2))
+        folder = os.path.dirname(self.cursor)
+        now = time.time()
+        earlier = {}
+        for ahead in range(5):
+            name = "mcp.json" + time.strftime(".mcp-nap-%Y%m%d-%H%M%S", time.localtime(now + ahead))
+            earlier[name] = name.encode()
+            with open(os.path.join(folder, name), "wb") as f:
+                f.write(earlier[name])
+        for name, idle in (("bare", []), ("typed", ["--idle", "0"])):
+            run = self.nap("wrap", name, *idle, "--client", "cursor")
+            self.assertEqual(run.returncode, 0, run.stderr)
+        for name, text in earlier.items():
+            with open(os.path.join(folder, name), "rb") as f:
+                self.assertEqual(f.read(), text, name)
+        made = sorted(set(self.cursor_backups()) - set(earlier))
+        self.assertEqual(len(made), 2)
+        with open(os.path.join(folder, made[0]), "rb") as f:
+            self.assertEqual(f.read(), before)
+        # "bare" had no args; only the first backup still says so.
+        self.assertEqual(self.nap("unwrap", "--client", "cursor").returncode, 0)
+        self.assertEqual(self.cursor_bytes(), before)
+
     @unittest.skipIf(os.name == "nt", "symlinks need admin on Windows")
     def test_link_planted_at_the_old_temp_name_is_not_written_through(self):
         self.write_cursor(json.dumps({"mcpServers": CURSOR_SERVERS}, indent=2))

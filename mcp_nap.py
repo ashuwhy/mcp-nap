@@ -603,7 +603,13 @@ def rewrite(command, argv):
     if not changed:
         print("nothing to %s" % command)
         return
-    backup = path + time.strftime(".mcp-nap-%Y%m%d-%H%M%S")
+    # Two runs inside one second get the same stamp; the first backup may be the only
+    # copy of the file as it was, and unwrap reads it.
+    stamp = backup = path + time.strftime(".mcp-nap-%Y%m%d-%H%M%S")
+    tries = 1
+    while os.path.lexists(backup):
+        tries += 1
+        backup = "%s-%d" % (stamp, tries)
     shutil.copy2(path, backup)
     print("backup: " + backup)
     if client:
