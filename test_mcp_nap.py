@@ -839,7 +839,9 @@ class CursorWrap(unittest.TestCase):
                 self.assertEqual(indent[0], indent[1])
                 self.assertEqual(wrapped[-2:] == b"\r\n", before[-2:] == b"\r\n")
                 self.assertEqual(wrapped[-1:] == b"\n", before[-1:] == b"\n")
-                self.assertEqual(b"\\u" in wrapped, b"\\u" in before)
+                # The wrapped command can hold "\\uv\\" on Windows, so look for the text itself.
+                self.assertEqual("日本".encode() in wrapped, "日本".encode() in before)
+                self.assertEqual(b"\\u65e5" in wrapped, b"\\u65e5" in before)
                 run = self.nap("unwrap", "--client", "cursor")
                 self.assertEqual(run.returncode, 0, run.stderr)
                 self.assertEqual(self.cursor_bytes(), before)
