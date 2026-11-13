@@ -1,12 +1,17 @@
 # mcp-nap
 
-Claude Code starts every stdio MCP server with every session, so five open sessions hold five idle copies of each server. mcp-nap stands in for each server, answers the tool list from a cache, and starts the real server only when one of its tools is called.
+Your MCP servers sleep until you call a tool.
+
+Claude Code, Cursor and VS Code each start their own copies of every stdio MCP server long before anything calls one, and keep them running: Claude Code one set per session, Cursor as soon as a window opens, VS Code one set per chat. mcp-nap stands in for each server, answers the client's startup requests from a cache, and starts the real server only when one of its tools is called. After 10 quiet minutes it stops it again. The model sees the same tool list either way; the saving is the idle node processes and their memory.
 
 ```bash
-uv tool install mcp-nap && mcp-nap wrap
+uv tool install mcp-nap
+mcp-nap wrap                   # Claude Code
+mcp-nap wrap --client cursor   # Cursor
+mcp-nap wrap --client vscode   # VS Code
 ```
 
-Then restart open Claude Code sessions. `wrap` rewrites every stdio server in your user config (`~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json`) to run through mcp-nap, and prints where it saved a backup first. Name servers to wrap only those: `mcp-nap wrap playwright shadcn`.
+`wrap` rewrites every stdio server in that client's config to run through mcp-nap and prints where it saved a backup first. Name servers to wrap only those: `mcp-nap wrap playwright shadcn`. What to do after `wrap` depends on the client, below. Servers that hold state lose it at the 10-minute stop: Playwright's open browser is the usual one, see [Servers that keep state](#servers-that-keep-state).
 
 To try it without installing:
 
@@ -14,11 +19,60 @@ To try it without installing:
 uvx mcp-nap wrap
 ```
 
-That works, but uvx stays running as the parent of every wrapped server, so each one costs about 56 MB instead of 22 MB. With four servers that is 223 MB per session instead of 89 MB. Install it with `uv tool install` (or `pipx install mcp-nap`) once you keep it.
+That works, but uvx stays running as the parent of every wrapped server, so each one costs about 56 MB instead of 22 MB. With four servers that is 223 MB per session instead of 89 MB. It also writes `uvx mcp-nap` into the config with no version, so which release runs is up to uv's cache at each start. Install it with `uv tool install` (or `pipx install mcp-nap`) once you keep it.
+
+## Clients
+
+Checked against Claude Code 2.1, Cursor 3.29 and VS Code 1.146 on macOS. All three change how they run servers often.
+
+### Claude Code
+
+Every session starts every stdio server and keeps it until the session ends, so five open sessions hold five idle copies of each. `mcp-nap wrap` edits the user servers in `~/.claude.json` (or `$CLAUDE_CONFIG_DIR/.claude.json`) through `claude mcp`, because live sessions write that file too. Then:
+
+> Restart open Claude Code sessions to pick this up.
+
+### Cursor
+
+As soon as a signed-in window opens, Cursor starts every enabled server, before any chat, and keeps it until you quit. A second window or workspace can add more copies. `mcp-nap wrap --client cursor` edits `~/.cursor/mcp.json` (`%USERPROFILE%\.cursor\mcp.json` on Windows). Then:
+
+> Cursor starts the new command by itself, but copies already running keep the old one: toggle each changed server off and on in Cursor Settings > Tools & MCP, or quit and reopen Cursor.
+
+Project `.cursor/mcp.json` files are not touched.
+
+### VS Code
+
+Chat in VS Code 1.146 runs on the Copilot agent host, which starts a full set of servers for every chat session and keeps it until you delete the chat or quit. Archiving a chat doesn't stop its set. Opening an empty new chat starts one more, dropped after 5 minutes if you never type. Wrapped, every one of those copies is a sleeping 22 MB wrapper, and the real server runs only around a tool call.
+
+`mcp-nap wrap --client vscode` edits the default profile's `mcp.json`: `~/Library/Application Support/Code/User/mcp.json` on macOS, `%APPDATA%\Code\User\mcp.json` on Windows, `~/.config/Code/User/mcp.json` on Linux (or under `$XDG_CONFIG_HOME`). Then:
+
+> VS Code picks up the new command in each chat the next time you send a message in it, or quit and reopen VS Code.
+
+- A server with `"sandboxEnabled": true` is left alone: the sandbox would not let mcp-nap write its cache.
+- On the older Local harness (`chat.defaultToCopilotHarness` off), VS Code already starts servers on first use, so mcp-nap only adds the idle stop. That harness also needs `rg` (ripgrep) on PATH to start any sandboxed server, wrapped or not; without it the server exits with `ripgrep (rg) not found`.
+- Other profiles, VS Code Insiders and workspace `.vscode/mcp.json` files are not touched.
+
+### Cursor and VS Code config files
+
+`wrap` and `unwrap` write the file the way it was laid out (indent, line endings, key order), so `unwrap` gives back the same bytes. A file laid out by hand gets reformatted once, with a note that the backup has it as it was. A file with comments or trailing commas is refused and left as it is, since those would be lost.
+
+### Any other client
+
+mcp-nap is a plain stdio server, so any client that runs stdio servers can use it. Put it in front of the server's command:
+
+```json
+"playwright": {
+  "command": "mcp-nap",
+  "args": ["playwright", "--", "npx", "-y", "@playwright/mcp@latest"]
+}
+```
+
+The first argument names the cache file, so give each server its own. If the client doesn't see your shell's PATH, use the full path that `command -v mcp-nap` prints. (`wrap` already writes the full path.)
 
 ## What it saves
 
-Measured on my laptop with four npx servers (mui, shadcn, playwright, chrome-devtools) per session. A session here is what Claude Code does at startup: spawn every server, initialize, list tools, then sit idle.
+With four servers, one session held 948 MB bare and 89 MB wrapped.
+
+Measured on my laptop with four npx servers (mui, shadcn, playwright, chrome-devtools) per session. A session here is what Claude Code does at startup: spawn every server, initialize, list tools, then sit idle. In Cursor and VS Code, count one session per set of copies the client starts.
 
 ```
 machine: Darwin arm64, 16 GB RAM, 6026 MB free at start, Python 3.15.2, node v22.16.0
@@ -65,9 +119,16 @@ RSS counts shared pages (the node binary, libc) once per process, so every colum
 
 ## How it works
 
-The first time a wrapped server runs, mcp-nap starts it, passes everything through, and saves its `initialize` and `tools/list` replies under `~/.cache/mcp-nap` (`$XDG_CACHE_HOME` if set). After that, a new session gets those replies from the cache and the server stays off. The first other request, usually a tool call, starts it. It stops again after 10 minutes with nothing in flight.
+The first time a wrapped server runs, mcp-nap starts it, passes everything through, and saves its `initialize`, `tools/list`, resource and prompt list replies under `~/.cache/mcp-nap` (`$XDG_CACHE_HOME` if set). After that, a new session gets those replies from the cache and the server stays off. Resource subscriptions and the log level, which Cursor and VS Code send on connect, are taken by mcp-nap and handed to the server when it starts. The first other request, usually a tool call, starts it. It stops again after 10 minutes with nothing in flight.
 
-If the server's command or its entry script changes, the cache is refilled on the next start. If the tool list changes anyway, mcp-nap sends `notifications/tools/list_changed` and the client refetches.
+If the server's command or its entry script changes, the cache is refilled on the next start. If the lists change anyway, mcp-nap sends `list_changed` and the client refetches.
+
+## What sleeping costs
+
+- The first call after a stop waits for the server to start, about half a second for the npx servers above.
+- No completions while asleep: `completion/complete` gets an empty list until something wakes the server.
+- No resource updates while asleep. Subscriptions are kept and passed on at the next start, but nothing is running to notice a change in between.
+- State the server holds dies at the stop, below.
 
 ## Servers that keep state
 
@@ -90,37 +151,25 @@ Some servers keep an OAuth token that dies on a schedule, and every call then fa
 }
 ```
 
-## Other clients
-
-`wrap` only edits Claude Code's config. mcp-nap is a plain stdio server, so any client that runs stdio servers can use it. Put it in front of the server's command:
-
-```json
-"playwright": {
-  "command": "mcp-nap",
-  "args": ["playwright", "--", "npx", "-y", "@playwright/mcp@latest"]
-}
-```
-
-The first argument names the cache file, so give each server its own. If the client doesn't see your shell's PATH, use the full path that `command -v mcp-nap` prints.
-
 ## Undo
 
 ```bash
-mcp-nap unwrap
+mcp-nap unwrap                   # or: unwrap --client cursor, unwrap --client vscode
 ```
 
-That puts every wrapped server back as it was, keeping any env changes made since. Or close all sessions and copy the backup back over the config. `wrap` printed its path; it sits next to the config as `.claude.json.mcp-nap-<date>-<time>`.
+That puts every wrapped server back as it was. Env edits you made to a wrapped entry after `wrap` are kept. Or quit the client and copy the backup back over the config. `wrap` printed its path; it sits next to the config as `.claude.json.mcp-nap-<date>-<time>` or `mcp.json.mcp-nap-<date>-<time>`.
 
 ## http and sse servers
 
-They are left alone. mcp-nap edits the config through `claude mcp remove` and `claude mcp add-json`, because live sessions write `~/.claude.json` too, and removing an http or sse server would also delete its OAuth login. Re-adding a server moves it to the end of the list, so if an http server sits between stdio servers, the stdio servers after it end up after it in the file. `wrap` prints a note when that happens. The order doesn't change how Claude Code runs them.
+They are left alone in every client. For Claude Code, mcp-nap edits the config through `claude mcp remove` and `claude mcp add-json`, because live sessions write `~/.claude.json` too, and removing an http or sse server would also delete its OAuth login. Re-adding a server moves it to the end of the list, so if an http server sits between stdio servers, the stdio servers after it end up after it in the file. `wrap` prints a note when that happens. The order doesn't change how Claude Code runs them.
 
 ## Limits
 
 - macOS, Linux and Windows. The tables above are from macOS. On Linux (a Debian container, node 22, Python 3.11) the tests pass and one `bench/measure.py --sessions 1 --reps 1` run gave 841 MB bare against 42 MB with `uv tool install`.
 - On Windows 11 (arm64, Python 3.9 and 3.13, node 22) the tests pass, and a wrapped `npx` filesystem server starts on the first tool call and leaves no `cmd.exe` or `node.exe` behind after the idle stop, after the session closes, or after the wrapper is killed. Not yet tried there: `wrap` against a real Claude Code install, and Claude Code starting the `mcp-nap` console script. If `claude` is npm's `claude.cmd`, cmd.exe may expand a `%NAME%` inside an env value as `wrap` passes it through.
+- `--client cursor` and `--client vscode` were run against the real apps on macOS only. Their tests pass on Linux too; they have not been run on Windows yet.
 - Stdio servers only.
-- `wrap` needs the `claude` CLI on PATH.
-- `wrap` and `unwrap` pass each server's entry, env values included, to `claude mcp add-json` as a command-line argument. For about a second per server, another user on the same machine can read it in `ps`.
+- Without `--client`, `wrap` needs the `claude` CLI on PATH.
+- Without `--client`, `wrap` and `unwrap` pass each server's entry, env values included, to `claude mcp add-json` as a command-line argument. For about a second per server, another user on the same machine can read it in `ps`.
 
 MIT licence.
