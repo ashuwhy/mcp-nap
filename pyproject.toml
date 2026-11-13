@@ -1,15 +1,16 @@
 [project]
 name = "mcp-nap"
 dynamic = ["version"]
-description = "Keeps stdio MCP servers asleep until a tool is called, so open Claude Code sessions stop holding idle copies."
+description = "Keeps stdio MCP servers asleep until a tool is called, so Claude Code, Cursor and VS Code stop holding idle copies."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.9"
 authors = [{ name = "Ashutosh Sharma" }]
-keywords = ["mcp", "claude-code", "model-context-protocol"]
+keywords = ["mcp", "claude-code", "cursor", "vscode", "model-context-protocol"]
 classifiers = [
     "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
 ]
