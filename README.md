@@ -1,4 +1,9 @@
-# mcp-nap
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/wordmark-dark.svg">
+    <img src="assets/wordmark-light.svg" alt="mcp-nap" width="400">
+  </picture>
+</h1>
 
 Your MCP servers sleep until you call a tool.
 
@@ -92,6 +97,11 @@ The first argument names the cache file, so give each server its own. If the cli
 ## What it saves
 
 With four servers, one session held 948 MB bare and 89 MB wrapped.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/chart-dark.svg">
+  <img src="assets/chart-light.svg" alt="Memory one session holds while idle with 4 MCP servers: 948 MB bare, 89 MB with mcp-nap" width="800">
+</picture>
 
 Measured on my laptop with four npx servers (mui, shadcn, playwright, chrome-devtools) per session. A session here is what Claude Code does at startup: spawn every server, initialize, list tools, then sit idle. In Cursor and VS Code, count one session per set of copies the client starts.
 
