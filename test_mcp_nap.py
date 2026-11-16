@@ -295,9 +295,9 @@ class CachedToolList(unittest.TestCase):
         self.ship(DRAFT_V1)
         self.first_run()
         self.assertEqual(os.stat(cache_dir).st_mode & 0o777, 0o700)
-        self.assertEqual(os.listdir(cache_dir), ["stand-in.json"])
-        cache = os.path.join(cache_dir, "stand-in.json")
-        self.assertEqual(os.stat(cache).st_mode & 0o777, 0o600)
+        self.assertEqual(sorted(os.listdir(cache_dir)), ["stand-in.json", "stand-in.log"])
+        for name in ("stand-in.json", "stand-in.log"):
+            self.assertEqual(os.stat(os.path.join(cache_dir, name)).st_mode & 0o777, 0o600)
 
     def test_resource_and_prompt_lists_come_from_the_cache(self):
         self.first_run_with_lists()
@@ -476,6 +476,54 @@ class DeadServer(unittest.TestCase):
                                  encoding="utf-8", env=env, timeout=30)
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertIn("could not start MCP server", json.loads(run.stdout)["error"]["message"])
+
+
+# Logs to stderr before every reply, as google-docs-mcp does, so a broken stderr kills it.
+CHATTY = r"""
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    print("[INFO] handling", msg["method"], file=sys.stderr, flush=True)
+    result = {"initialize": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                             "serverInfo": {"name": "chatty", "version": "0"}},
+              "tools/list": {"tools": [{"name": "ping", "inputSchema": {"type": "object"}}]}
+              }.get(msg["method"], {"content": [{"type": "text", "text": "pong"}]})
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+"""
+
+
+class ClosedStderr(unittest.TestCase):
+    def test_server_survives_a_client_that_closed_its_end_of_stderr(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        server = os.path.join(tmp.name, "chatty.py")
+        with open(server, "w") as f:
+            f.write(CHATTY)
+        env = {k: v for k, v in os.environ.items() if k != "XDG_CACHE_HOME"}
+        env["HOME"] = env["USERPROFILE"] = tmp.name
+        read_end, write_end = os.pipe()
+        os.close(read_end)
+        nap = subprocess.Popen([sys.executable, NAP, "chatty", "--", sys.executable, server],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=write_end,
+                               encoding="utf-8", env=env)
+        os.close(write_end)
+        self.addCleanup(nap.wait, 10)
+        self.addCleanup(nap.stdout.close)
+        self.addCleanup(nap.stdin.close)
+        for request in ({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+                        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                        {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                         "params": {"name": "ping", "arguments": {}}}):
+            nap.stdin.write(json.dumps(request) + "\n")
+        nap.stdin.flush()
+        # Stdin stays open until the reply is in: mcp-nap stops the server at end of input.
+        nap.stdout.readline()
+        reply = json.loads(nap.stdout.readline())
+        self.assertEqual(reply["result"]["content"][0]["text"], "pong", reply)
+        with open(os.path.join(tmp.name, ".cache", "mcp-nap", "chatty.log")) as log:
+            self.assertIn("handling tools/call", log.read())
 
 
 class ProgramLookup(unittest.TestCase):

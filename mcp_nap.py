@@ -62,6 +62,7 @@ LOGIN_NOTE = ("mcp-nap: the OAuth login expired, so the sign-in page is now open
 class Lazy:
     def __init__(self, name, cmd, idle, reauth):
         self.cache_path = os.path.join(CACHE_DIR, name + ".json")
+        self.log_path = os.path.join(CACHE_DIR, name + ".log")
         self.cmd = cmd
         # Popen on Windows finds npx.exe but not npx.cmd.
         self.argv = [on_path(cmd[0]) or cmd[0]] + cmd[1:]
@@ -116,10 +117,22 @@ class Lazy:
         # A server stopped for idleness leaves its exit marker behind; drop it.
         while not self.internal.empty():
             self.internal.get_nowait()
+        # Not the client's stderr: Claude Code sessions were seen with that pipe closed, and a
+        # node server inherits it and dies of EPIPE on its first log line, mid tool call.
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        os.chmod(CACHE_DIR, 0o700)
+        log = os.open(self.log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                      | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        if os.fstat(log).st_size > 1 << 20:
+            os.ftruncate(log, 0)
         # MCP is UTF-8 whatever the locale; Windows pipes would default to cp1252.
-        child = self.child = subprocess.Popen(
-            self.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8", bufsize=1
-        )
+        try:
+            child = self.child = subprocess.Popen(
+                self.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
+                encoding="utf-8", bufsize=1
+            )
+        finally:
+            os.close(log)
         threading.Thread(target=self.pump_child, args=(child,), daemon=True).start()
         self.send_child({"jsonrpc": "2.0", "id": INIT_ID, "method": "initialize",
                          "params": self.client_init})
