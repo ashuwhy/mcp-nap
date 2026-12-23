@@ -581,6 +581,89 @@ class RemovedWorkingDirectory(unittest.TestCase):
             self.assertEqual(os.path.realpath(f.read()), os.path.realpath(self.home))
 
 
+# Slow to leave: once stdin closes it stays until the next server is up, and that one answers
+# nothing until the old one has gone. "login" stands for the server's own login command, and
+# a call to "nobody" never gets a reply.
+LINGERS = r"""
+import json, os, sys, time
+here = os.path.dirname(__file__)
+
+def mark(name):
+    open(os.path.join(here, name), "w").close()
+
+def wait_for(name):
+    for _ in range(200):
+        if os.path.exists(os.path.join(here, name)):
+            return
+        time.sleep(0.05)
+
+if sys.argv[1:] == ["login"]:
+    sys.exit()
+replacement = os.path.exists(os.path.join(here, "leaving"))
+if replacement:
+    mark("next")
+    wait_for("left")
+    # mcp-nap still has to notice that the old one's pipe closed.
+    time.sleep(0.5)
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    result = {"initialize": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                             "serverInfo": {"name": "lingers", "version": "0"}},
+              "tools/list": {"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]}
+              }.get(msg["method"])
+    if result is None:
+        to = msg["params"]["arguments"]["to"]
+        if to == "nobody":
+            continue
+        result = {"content": [{"type": "text", "text": to}], "isError": to == "invalid_grant"}
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+if not replacement:
+    mark("leaving")
+    wait_for("next")
+    mark("left")
+"""
+
+
+class OverlappingServers(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = tmp.name
+        self.server = os.path.join(self.home, "lingers.py")
+        with open(self.server, "w") as f:
+            f.write(LINGERS)
+
+    def open(self, opts):
+        session = Session(self.home, [sys.executable, self.server], opts)
+        self.addCleanup(session.close)
+        return session
+
+    def call_while_the_old_server_leaves(self, session):
+        deadline = time.monotonic() + 10
+        while not os.path.exists(os.path.join(self.home, "leaving")):
+            self.assertLess(time.monotonic(), deadline, "the first server was never stopped")
+            time.sleep(0.05)
+        return session.reply("tools/call", {"name": "echo", "arguments": {"to": "hello"}})
+
+    def test_call_during_an_idle_stop_is_answered_by_the_new_server(self):
+        reply = self.call_while_the_old_server_leaves(self.open(["--idle", "1"]))
+        self.assertNotIn("error", reply)
+        self.assertEqual(reply["result"]["content"][0]["text"], "hello")
+
+    def test_login_fails_only_the_calls_the_old_server_had(self):
+        session = self.open(["--reauth", "login"])
+        session.send({"jsonrpc": "2.0", "id": "unanswered", "method": "tools/call",
+                      "params": {"name": "echo", "arguments": {"to": "nobody"}}})
+        session.call("echo", "invalid_grant")
+        reply = self.call_while_the_old_server_leaves(session)
+        self.assertNotIn("error", reply)
+        self.assertEqual(reply["result"]["content"][0]["text"], "hello")
+        failed = [m["error"]["message"] for m in session.notes if m.get("id") == "unanswered"]
+        self.assertEqual(failed, ["MCP server exited"])
+
+
 # Logs to stderr before every reply, as google-docs-mcp does, so a broken stderr kills it.
 CHATTY = r"""
 import json, sys
