@@ -660,6 +660,9 @@ class OverlappingServers(unittest.TestCase):
         reply = self.call_while_the_old_server_leaves(session)
         self.assertNotIn("error", reply)
         self.assertEqual(reply["result"]["content"][0]["text"], "hello")
+        # Another thread sends this one, so it can land after the reply above.
+        while not any(m.get("id") == "unanswered" for m in session.notes):
+            session.notes.append(session.inbox.get(timeout=10))
         failed = [m["error"]["message"] for m in session.notes if m.get("id") == "unanswered"]
         self.assertEqual(failed, ["MCP server exited"])
 
