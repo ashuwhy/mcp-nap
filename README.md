@@ -19,6 +19,22 @@ It saves memory, not tokens: the model sees the same tool list either way. It's 
 
 ## Install
 
+### Let Claude do it
+
+Copy this, paste it into Claude Code and answer its question. It works in Cursor and VS Code chat too.
+
+```text
+Set up mcp-nap for me: https://github.com/ashuwhy/mcp-nap
+It keeps my MCP servers asleep until one is needed, so they stop using my RAM.
+
+1. Run `uv tool install mcp-nap`. If I don't have uv, install it first from https://docs.astral.sh/uv. If mcp-nap is not found afterwards, run `uv tool update-shell` and open a new shell.
+2. Show me the names of my MCP servers that have a "command", and ask which ones to wrap. Never show me or print any keys or env values.
+3. Run `mcp-nap wrap NAME...` with the ones I pick. Wrap Playwright and other browser servers in a separate run with `--idle 0`, or they lose their open browser. For Cursor add `--client cursor`, for VS Code add `--client vscode`. Don't edit the config files yourself.
+4. Tell me in simple words what changed, what I have to restart, and that `mcp-nap unwrap` (with the same --client) puts it all back.
+```
+
+### Or run it yourself
+
 ```bash
 uv tool install mcp-nap        # or: pipx install mcp-nap
 mcp-nap wrap                   # Claude Code
@@ -33,30 +49,6 @@ Then restart the client. The exact step for each one is under [Clients](#clients
 Playwright and other servers that hold state lose it at the 10-minute stop. Wrap those with `--idle 0`, see [Servers that keep state](#servers-that-keep-state).
 
 `uvx mcp-nap wrap` works too, but uvx stays running next to every wrapped server, so each one costs 56 MB instead of 22 MB, and the config gets no fixed version.
-
-<details>
-<summary><b>Let your agent set it up</b></summary>
-
-Paste this to Claude Code, Cursor, VS Code chat or any agent that can run commands on your machine:
-
-```text
-Set up mcp-nap (https://github.com/ashuwhy/mcp-nap) so my stdio MCP servers sleep until a tool is called.
-
-1. If `uv --version` fails, install uv the way https://docs.astral.sh/uv/getting-started/installation/ says. Run `uv tool install mcp-nap`, then `mcp-nap --help`. If mcp-nap is not found, run `uv tool update-shell` and use a new shell.
-2. Check which of these I use and list the stdio servers (entries with a "command") in each. Read the files only; never print env values or headers, they often hold API keys.
-   - Claude Code: `claude` is on PATH; top-level "mcpServers" in ~/.claude.json
-   - Cursor: "mcpServers" in ~/.cursor/mcp.json
-   - VS Code: "servers" in ~/Library/Application Support/Code/User/mcp.json (macOS), %APPDATA%\Code\User\mcp.json (Windows) or ~/.config/Code/User/mcp.json (Linux)
-3. Show me the list and ask which to wrap. Flag servers that keep state between calls (Playwright and other browser servers) and suggest --idle 0 for them.
-4. Wrap with mcp-nap only, never by editing a config yourself:
-   Claude Code: mcp-nap wrap NAME...
-   Cursor:      mcp-nap wrap NAME... --client cursor
-   VS Code:     mcp-nap wrap NAME... --client vscode
-   Wrap the stateful ones in a separate run with --idle 0 added.
-5. Tell me what each run printed (backup path, any note, the restart step), and that `mcp-nap unwrap` with the same --client undoes it.
-```
-
-</details>
 
 ## What it saves
 
