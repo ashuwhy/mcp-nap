@@ -52,7 +52,7 @@ ASLEEP = {"resources/subscribe": ("resources", "subscribe"),
 REPLAYED = ("logging/setLevel", "resources/subscribe")
 INTERNAL_IDS = (INIT_ID, TOOLS_ID) + tuple("mcp-nap-" + method for method in (*LISTS, *REPLAYED))
 CODE_SUFFIXES = (".js", ".mjs", ".cjs", ".ts", ".py", ".exe")
-__version__ = "0.2.3"
+__version__ = "0.2.4"
 
 LOGIN_URL = re.compile(r"https://\S+")
 LOGIN_NOTE = ("mcp-nap: the OAuth login expired, so the sign-in page is now open in the "
