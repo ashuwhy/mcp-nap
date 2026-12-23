@@ -111,7 +111,7 @@ class Lazy:
             if msg.get("id") == want_id:
                 return msg
             if msg.get("exited"):
-                raise OSError("server exited during startup")
+                raise OSError("server exited during startup" + msg["log_tail"])
 
     def start_child(self):
         # A server stopped for idleness leaves its exit marker behind; drop it.
@@ -125,15 +125,16 @@ class Lazy:
                       | getattr(os, "O_NOFOLLOW", 0), 0o600)
         if os.fstat(log).st_size > 1 << 20:
             os.ftruncate(log, 0)
+        log_start = os.fstat(log).st_size
         # MCP is UTF-8 whatever the locale; Windows pipes would default to cp1252.
         try:
             child = self.child = subprocess.Popen(
                 self.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
-                encoding="utf-8", bufsize=1
+                encoding="utf-8", bufsize=1, cwd=live_cwd()
             )
         finally:
             os.close(log)
-        threading.Thread(target=self.pump_child, args=(child,), daemon=True).start()
+        threading.Thread(target=self.pump_child, args=(child, log_start), daemon=True).start()
         self.send_child({"jsonrpc": "2.0", "id": INIT_ID, "method": "initialize",
                          "params": self.client_init})
         try:
@@ -192,7 +193,19 @@ class Lazy:
             reply = {"result": {}}
         self.send_client({"jsonrpc": "2.0", "id": msg["id"], **reply})
 
-    def pump_child(self, child):
+    def log_tail(self, start):
+        """The last lines logged since start, as a suffix for an error message."""
+        try:
+            with open(self.log_path, "rb") as log:
+                log.seek(max(start, os.fstat(log.fileno()).st_size - 8192))
+                lines = log.read().decode("utf-8", "replace").splitlines()
+        except OSError:
+            return ""
+        # Node prints the cause above its stack frames, which would fill the tail.
+        lines = [line.strip() for line in lines if not re.match(r"\s*at |\W*$", line)]
+        return ": " + "\n".join(lines[-5:]) if lines else ""
+
+    def pump_child(self, child, log_start):
         for line in child.stdout:
             try:
                 msg = json.loads(line)
@@ -215,7 +228,8 @@ class Lazy:
                         msg["result"].setdefault("content", []).append(
                             {"type": "text", "text": LOGIN_NOTE})
             self.send_client(msg)
-        self.internal.put({"exited": True})
+        log_tail = self.log_tail(log_start)
+        self.internal.put({"exited": True, "log_tail": log_tail})
         # The server died with requests outstanding; fail them rather than hang the session.
         with self.lock:
             orphans, self.in_flight = self.in_flight, set()
@@ -223,7 +237,7 @@ class Lazy:
                 self.child = None
         for rid in orphans:
             self.send_client({"jsonrpc": "2.0", "id": rid,
-                              "error": {"code": -32603, "message": "MCP server exited"}})
+                              "error": {"code": -32603, "message": "MCP server exited" + log_tail}})
 
     def reap_idle(self):
         while True:
@@ -256,7 +270,7 @@ class Lazy:
                 self.login = subprocess.Popen(
                     self.argv + [self.reauth], stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8",
-                    errors="replace")
+                    errors="replace", cwd=live_cwd())
                 threading.Thread(target=self.watch_login, args=(self.login,), daemon=True).start()
         if url:
             self.open_login(url)
@@ -391,6 +405,15 @@ def on_path(name):
             if os.path.isfile(candidate):
                 return candidate
     return None
+
+
+def live_cwd():
+    # Claude Code can start mcp-nap in a directory that has since been removed, and node
+    # dies at load when it inherits one.
+    try:
+        return os.getcwd()
+    except OSError:
+        return os.path.expanduser("~")
 
 
 def kill(proc):

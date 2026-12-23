@@ -91,7 +91,7 @@ DOCS_V2 = {"resources": [{"uri": "file:///readme.md", "name": "readme"},
 class Session:
     """One client connection to mcp-nap; messages that are not the awaited reply pile up in notes."""
 
-    def __init__(self, home, cmd, opts=(), xdg_cache=None):
+    def __init__(self, home, cmd, opts=(), xdg_cache=None, doomed_cwd=None):
         env = {k: v for k, v in os.environ.items() if k != "XDG_CACHE_HOME"}
         env["HOME"] = home
         # expanduser reads USERPROFILE on Windows.
@@ -100,7 +100,10 @@ class Session:
             env["XDG_CACHE_HOME"] = xdg_cache
         self.proc = subprocess.Popen([sys.executable, NAP, "stand-in", *opts, "--"] + cmd,
                                      stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, encoding="utf-8", env=env)
+                                     stdout=subprocess.PIPE, encoding="utf-8", env=env,
+                                     cwd=doomed_cwd)
+        if doomed_cwd:
+            os.rmdir(doomed_cwd)
         self.inbox = queue.Queue()
         self.notes = []
         self.last_id = 0
@@ -432,6 +435,16 @@ class CachedToolList(unittest.TestCase):
         self.fail("server %d outlived the wrapper" % pid)
 
 
+    def test_call_that_finds_the_server_broken_says_why(self):
+        self.ship(DRAFT_V1)
+        self.first_run()
+        with open(self.tools_file, "w") as f:
+            f.write("half a build")
+        session = self.open()
+        reply = session.reply("tools/call", {"name": "createDraft", "arguments": {"to": "a"}})
+        self.assertIn("JSONDecodeError", reply["error"]["message"])
+
+
 class IdleStop(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -476,6 +489,84 @@ class DeadServer(unittest.TestCase):
                                  encoding="utf-8", env=env, timeout=30)
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertIn("could not start MCP server", json.loads(run.stdout)["error"]["message"])
+
+    def test_startup_error_names_the_cause_from_this_starts_log(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = {k: v for k, v in os.environ.items() if k != "XDG_CACHE_HOME"}
+        env["HOME"] = env["USERPROFILE"] = tmp.name
+        cache = os.path.join(tmp.name, ".cache", "mcp-nap")
+        os.makedirs(cache)
+        with open(os.path.join(cache, "dead.log"), "w") as log:
+            log.write("Error: crash from last week\n")
+        # Node prints the cause above ten stack frames, so a plain tail would miss it.
+        crash = ("Error: Cannot find module 'left-pad'\n" + "    at load (node:internal:1:1)\n" * 10
+                 + "  code: 'MODULE_NOT_FOUND'\n}\n\nNode.js v26.15.0\n")
+        init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+        run = subprocess.run([sys.executable, NAP, "dead", "--", sys.executable, "-c",
+                              "import sys; sys.stdin.readline(); sys.exit(%r)" % crash],
+                             input=json.dumps(init) + "\n", capture_output=True,
+                             encoding="utf-8", env=env, timeout=30)
+        message = json.loads(run.stdout)["error"]["message"]
+        self.assertIn("Cannot find module 'left-pad'", message)
+        self.assertNotIn("last week", message)
+
+
+# Dies at load without a working directory, as node does. "login" stands for the server's
+# own login command, and records where it ran.
+NEEDS_CWD = r"""
+import json, os, sys
+cwd = os.getcwd()
+if sys.argv[1:] == ["login"]:
+    with open(os.path.join(os.path.dirname(__file__), "login_cwd"), "w") as f:
+        f.write(cwd)
+    sys.exit()
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    result = {"initialize": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                             "serverInfo": {"name": "needs-cwd", "version": "0"}},
+              "tools/list": {"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]}
+              }.get(msg["method"])
+    if result is None:
+        to = msg["params"]["arguments"]["to"]
+        result = {"content": [{"type": "text", "text": to}], "isError": to == "invalid_grant"}
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+"""
+
+
+@unittest.skipIf(sys.platform == "win32", "Windows won't remove a directory in use")
+class RemovedWorkingDirectory(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = tmp.name
+        server = os.path.join(self.home, "needs_cwd.py")
+        with open(server, "w") as f:
+            f.write(NEEDS_CWD)
+        self.cmd = [sys.executable, server]
+
+    def open(self, opts=()):
+        doomed = os.path.join(self.home, "doomed")
+        os.mkdir(doomed)
+        session = Session(self.home, self.cmd, opts, doomed_cwd=doomed)
+        self.addCleanup(session.close)
+        return session
+
+    def test_server_still_starts_and_answers_a_call(self):
+        reply = self.open().call("echo", "hello")
+        self.assertEqual(reply["content"][0]["text"], "hello")
+
+    def test_login_still_runs(self):
+        self.open(["--reauth", "login"]).call("echo", "invalid_grant")
+        ran_in = os.path.join(self.home, "login_cwd")
+        deadline = time.monotonic() + 10
+        while not (os.path.exists(ran_in) and os.path.getsize(ran_in)):
+            self.assertLess(time.monotonic(), deadline, "the login never got going")
+            time.sleep(0.05)
+        with open(ran_in) as f:
+            self.assertEqual(os.path.realpath(f.read()), os.path.realpath(self.home))
 
 
 # Logs to stderr before every reply, as google-docs-mcp does, so a broken stderr kills it.
