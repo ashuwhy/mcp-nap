@@ -113,10 +113,10 @@ class Lazy:
             if msg.get("exited"):
                 raise OSError("server exited during startup" + msg["log_tail"])
 
-    def start_child(self):
-        # A server stopped for idleness leaves its exit marker behind; drop it.
-        while not self.internal.empty():
-            self.internal.get_nowait()
+    def start_child(self, calls=()):
+        # The server before this one may still be exiting. It keeps its own two, so its exit
+        # marker and the calls it fails are never this server's.
+        self.internal, self.in_flight = queue.Queue(), set(calls)
         # Not the client's stderr: Claude Code sessions were seen with that pipe closed, and a
         # node server inherits it and dies of EPIPE on its first log line, mid tool call.
         os.makedirs(CACHE_DIR, exist_ok=True)
@@ -135,7 +135,8 @@ class Lazy:
             )
         finally:
             os.close(log)
-        threading.Thread(target=self.pump_child, args=(child, log_start), daemon=True).start()
+        threading.Thread(target=self.pump_child, daemon=True,
+                         args=(child, self.internal, self.in_flight, log_start)).start()
         self.send_child({"jsonrpc": "2.0", "id": INIT_ID, "method": "initialize",
                          "params": self.client_init})
         try:
@@ -206,18 +207,18 @@ class Lazy:
         lines = [line.strip() for line in lines if not re.match(r"\s*at |\W*$", line)]
         return ": " + "\n".join(lines[-5:]) if lines else ""
 
-    def pump_child(self, child, log_start):
+    def pump_child(self, child, internal, in_flight, log_start):
         for line in child.stdout:
             try:
                 msg = json.loads(line)
             except ValueError:
                 continue
             if msg.get("id") in INTERNAL_IDS:
-                self.internal.put(msg)
+                internal.put(msg)
                 continue
             if "method" not in msg:
                 with self.lock:
-                    self.in_flight.discard(msg.get("id"))
+                    in_flight.discard(msg.get("id"))
                     self.last_used = time.monotonic()
                 # Only failures count: reading a doc that mentions invalid_grant is fine.
                 failed = "error" in msg or msg.get("result", {}).get("isError")
@@ -230,10 +231,11 @@ class Lazy:
                             {"type": "text", "text": LOGIN_NOTE})
             self.send_client(msg)
         log_tail = self.log_tail(log_start)
-        self.internal.put({"exited": True, "log_tail": log_tail})
+        internal.put({"exited": True, "log_tail": log_tail})
         # The server died with requests outstanding; fail them rather than hang the session.
         with self.lock:
-            orphans, self.in_flight = self.in_flight, set()
+            orphans = list(in_flight)
+            in_flight.clear()
             if self.child is child:
                 self.child = None
         for rid in orphans:
@@ -307,13 +309,14 @@ class Lazy:
             self.stop(child)
 
     def forward(self, msg):
+        calls = [msg["id"]] if "id" in msg and "method" in msg else []
         with self.lock:
             self.last_used = time.monotonic()
             running = self.child is not None
-            if "id" in msg and "method" in msg:
-                self.in_flight.add(msg["id"])
+            if running:
+                self.in_flight.update(calls)
         if not running:
-            self.start_child()
+            self.start_child(calls)
         self.send_child(msg)
 
     def handle(self, msg):
