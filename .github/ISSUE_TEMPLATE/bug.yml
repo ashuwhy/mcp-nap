@@ -1,0 +1,36 @@
+name: Something broke
+description: A server that won't wake, a wrap that went wrong, a client that lost its tools
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: input
+    id: client
+    attributes:
+      label: Client and version
+      placeholder: Claude Code 2.1.357
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: OS, and what `mcp-nap --version` prints
+      placeholder: macOS 27.4, mcp-nap 0.2.2
+    validations:
+      required: true
+  - type: textarea
+    id: entry
+    attributes:
+      label: The server's config entry
+      description: Take out API keys and tokens first. Env values and headers often hold them.
+      render: json
+  - type: textarea
+    id: log
+    attributes:
+      label: The server's log
+      description: The last lines of `~/.cache/mcp-nap/<name>.log`. Check it for secrets too.
+      render: text

@@ -1,0 +1,15 @@
+name: Numbers from your machine
+description: What bench/measure.py printed for you
+body:
+  - type: textarea
+    id: output
+    attributes:
+      label: Output of `python3 bench/measure.py`
+      description: Linux and Windows runs are the ones missing most.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything odd about the setup?
