@@ -125,7 +125,8 @@ class Lazy:
                       | getattr(os, "O_NOFOLLOW", 0), 0o600)
         if os.fstat(log).st_size > 1 << 20:
             os.ftruncate(log, 0)
-        log_start = os.fstat(log).st_size
+        # Windows drops O_APPEND when the server inherits the file, and it would write from the top.
+        log_start = os.lseek(log, 0, os.SEEK_END)
         # MCP is UTF-8 whatever the locale; Windows pipes would default to cp1252.
         try:
             child = self.child = subprocess.Popen(
