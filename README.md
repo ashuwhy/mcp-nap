@@ -7,26 +7,35 @@
 
 Your MCP servers sleep until you call a tool.
 
-Claude Code, Cursor and VS Code each start their own copies of every stdio MCP server long before anything calls one, and keep them running: Claude Code one set per session, Cursor as soon as a window opens, VS Code one set per chat. mcp-nap stands in for each server, answers the client's startup requests from a cache, and starts the real server only when one of its tools is called. After 10 quiet minutes it stops it again. The model sees the same tool list either way; the saving is the idle node processes and their memory.
+[![PyPI](https://img.shields.io/pypi/v/mcp-nap)](https://pypi.org/project/mcp-nap/)
+[![tests](https://github.com/ashuwhy/mcp-nap/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/ashuwhy/mcp-nap/actions/workflows/test.yml)
+[![MIT license](https://img.shields.io/pypi/l/mcp-nap)](https://github.com/ashuwhy/mcp-nap/blob/main/LICENSE)
+
+<img src="assets/demo.webp" alt="Six MCP servers all running. mcp-nap sweeps across and puts them to sleep, then wakes only the one being used. Five sessions of four servers go from 3836 MB to 447 MB." width="800">
+
+Claude Code, Cursor and VS Code each start their own copies of every stdio MCP server long before anything calls one, and keep them running. mcp-nap stands in for each server, answers the client's startup requests from a cache, and starts the real server only when one of its tools is called. After 10 quiet minutes it stops it again.
+
+It saves memory, not tokens: the model sees the same tool list either way. It's one Python file with no dependencies.
+
+## Install
 
 ```bash
-uv tool install mcp-nap
+uv tool install mcp-nap        # or: pipx install mcp-nap
 mcp-nap wrap                   # Claude Code
 mcp-nap wrap --client cursor   # Cursor
 mcp-nap wrap --client vscode   # VS Code
 ```
 
-`wrap` rewrites every stdio server in that client's config to run through mcp-nap and prints where it saved a backup first. Name servers to wrap only those: `mcp-nap wrap playwright shadcn`. What to do after `wrap` depends on the client, below. Servers that hold state lose it at the 10-minute stop: Playwright's open browser is the usual one, see [Servers that keep state](#servers-that-keep-state).
+Then restart the client. The exact step for each one is under [Clients](#clients).
 
-To try it without installing:
+`wrap` saves a backup of that client's config, prints where it is, and rewrites every stdio server in it to run through mcp-nap. Name servers to wrap only those: `mcp-nap wrap playwright shadcn`. `mcp-nap unwrap` [puts it all back](#undo).
 
-```bash
-uvx mcp-nap wrap
-```
+Playwright and other servers that hold state lose it at the 10-minute stop. Wrap those with `--idle 0`, see [Servers that keep state](#servers-that-keep-state).
 
-That works, but uvx stays running as the parent of every wrapped server, so each one costs about 56 MB instead of 22 MB. With four servers that is 223 MB per session instead of 89 MB. It also writes `uvx mcp-nap` into the config with no version, so which release runs is up to uv's cache at each start. Install it with `uv tool install` (or `pipx install mcp-nap`) once you keep it.
+`uvx mcp-nap wrap` works too, but uvx stays running next to every wrapped server, so each one costs 56 MB instead of 22 MB, and the config gets no fixed version.
 
-## Let your agent set it up
+<details>
+<summary><b>Let your agent set it up</b></summary>
 
 Paste this to Claude Code, Cursor, VS Code chat or any agent that can run commands on your machine:
 
@@ -46,6 +55,25 @@ Set up mcp-nap (https://github.com/ashuwhy/mcp-nap) so my stdio MCP servers slee
    Wrap the stateful ones in a separate run with --idle 0 added.
 5. Tell me what each run printed (backup path, any note, the restart step), and that `mcp-nap unwrap` with the same --client undoes it.
 ```
+
+</details>
+
+## What it saves
+
+Four `npx` servers (mui, shadcn, playwright, chrome-devtools), sitting idle on a 16 GB Mac:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/chart-dark.svg">
+  <img src="assets/chart-light.svg" alt="Memory one session holds while idle with 4 MCP servers: 948 MB bare, 89 MB with mcp-nap" width="800">
+</picture>
+
+| open sessions | without | with mcp-nap |
+|---|---|---|
+| 1 | 948 MB | 89 MB |
+| 3 | 2635 MB | 268 MB |
+| 5 | 3836 MB | 447 MB |
+
+The price is the first call to a sleeping server: about half a second for three of these, 1.1 s for playwright. macOS was compressing memory during the 3 and 5 session runs, so the "without" numbers there read low. The full tables, the method and how to rerun it are in [bench/README.md](https://github.com/ashuwhy/mcp-nap/blob/main/bench/README.md).
 
 ## Clients
 
@@ -93,60 +121,6 @@ mcp-nap is a plain stdio server, so any client that runs stdio servers can use i
 ```
 
 The first argument names the cache file, so give each server its own. If the client doesn't see your shell's PATH, use the full path that `command -v mcp-nap` prints. (`wrap` already writes the full path.)
-
-## What it saves
-
-With four servers, one session held 948 MB bare and 89 MB wrapped.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/chart-dark.svg">
-  <img src="assets/chart-light.svg" alt="Memory one session holds while idle with 4 MCP servers: 948 MB bare, 89 MB with mcp-nap" width="800">
-</picture>
-
-Measured on my laptop with four npx servers (mui, shadcn, playwright, chrome-devtools) per session. A session here is what Claude Code does at startup: spawn every server, initialize, list tools, then sit idle. In Cursor and VS Code, count one session per set of copies the client starts.
-
-```
-machine: Darwin arm64, 16 GB RAM, 6026 MB free at start, Python 3.15.2, node v22.16.0
-uv 0.10.2, uv tool install picked Python 3.13.5
-env: npm_config_prefer_offline=true npm_config_update_notifier=false CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS=1 CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS=1
-```
-
-Resident memory, 4 servers per session, wrapper cache warm:
-
-| sessions | bare | mcp-nap (uv tool install) | mcp-nap (python3 mcp_nap.py) | mcp-nap (uvx) |
-|---|---|---|---|---|
-| 1 | 948 MB (948 MB/session) | 89 MB (89 MB/session) | 75 MB (75 MB/session) | 222 MB (222 MB/session) |
-| 3 | 2635 MB (878 MB/session) | 268 MB (89 MB/session) | 228 MB (76 MB/session) | 668 MB (223 MB/session) |
-| 5 | 3836 MB (767 MB/session) | 447 MB (89 MB/session) | 379 MB (76 MB/session) | 1115 MB (223 MB/session) |
-
-- mcp-nap (uv tool install) wrapper: 22.4 MB per wrapped server
-- mcp-nap (python3 mcp_nap.py) wrapper: 19.0 MB per wrapped server
-- mcp-nap (uvx) wrapper: 55.7 MB per wrapped server, uvx stayed as parent in 20 of 20
-- memory pressure at 3 sessions, bare: the compressor grew 486 MB while measuring, so that cell reads up to that much low
-- memory pressure at 5 sessions, bare: the compressor grew 826 MB while measuring, so that cell reads up to that much low
-
-Delay, median of 3 runs (nap = python3 mcp_nap.py; cold = no mcp-nap cache yet, asleep = warm cache, server not started):
-
-| server | bare start | nap start cold | nap start warm | uv tool start warm | uvx start warm | bare call | nap call asleep |
-|---|---|---|---|---|---|---|---|
-| mui | 515 ms | 517 ms | 34 ms | 33 ms | 73 ms | 6 ms | 541 ms |
-| shadcn | 536 ms | 531 ms | 33 ms | 28 ms | 69 ms | 8 ms | 504 ms |
-| playwright | 523 ms | 532 ms | 34 ms | 29 ms | 72 ms | 927 ms | 1.1 s |
-| chrome-devtools | 593 ms | 600 ms | 33 ms | 28 ms | 68 ms | 12 ms | 568 ms |
-
-The bare cells at 3 and 5 sessions were measured while macOS was compressing pages, so they read low and the saving there is larger than shown. The 1-session row had no pressure.
-
-The delay is paid on the first call to a server after it went to sleep, then calls run at the bare speed until it idles out. Startup gets faster, because the tool list comes from the cache instead of a fresh node process.
-
-To rerun it on your machine (needs uv and node, about 5 minutes):
-
-```bash
-python3 bench/measure.py
-```
-
-It builds the wheel from the checkout, installs it with `uv tool install` into a temp dir, uses its own temp cache, and skips a session count when there isn't free memory for it. `--sessions 1,3` and `--reps 1` make it shorter; `--skip-uv` runs only bare and `python3 mcp_nap.py`.
-
-RSS counts shared pages (the node binary, libc) once per process, so every column reads high. Read the difference between columns, not the absolute numbers.
 
 ## How it works
 
@@ -196,11 +170,17 @@ They are left alone in every client. For Claude Code, mcp-nap edits the config t
 
 ## Limits
 
-- macOS, Linux and Windows. The tables above are from macOS. On Linux (a Debian container, node 22, Python 3.11) the tests pass and one `bench/measure.py --sessions 1 --reps 1` run gave 841 MB bare against 42 MB with `uv tool install`.
+- macOS, Linux and Windows. The numbers above are from macOS. On Linux (a Debian container, node 22, Python 3.11) the tests pass and one `bench/measure.py --sessions 1 --reps 1` run gave 841 MB bare against 42 MB with `uv tool install`.
 - On Windows 11 (arm64, Python 3.9 and 3.13, node 22) the tests pass, and a wrapped `npx` filesystem server starts on the first tool call and leaves no `cmd.exe` or `node.exe` behind after the idle stop, after the session closes, or after the wrapper is killed. Not yet tried there: `wrap` against a real Claude Code install, and Claude Code starting the `mcp-nap` console script. If `claude` is npm's `claude.cmd`, cmd.exe may expand a `%NAME%` inside an env value as `wrap` passes it through.
 - `--client cursor` and `--client vscode` were run against the real apps on macOS only. Their tests pass on Linux and Windows too.
 - Stdio servers only.
 - Without `--client`, `wrap` needs the `claude` CLI on PATH.
 - Without `--client`, `wrap` and `unwrap` pass each server's entry, env values included, to `claude mcp add-json` as a command-line argument. For about a second per server, another user on the same machine can read it in `ps`.
 
-MIT licence.
+## Contributing
+
+`python3 -m unittest` runs the tests, nothing to install. [CONTRIBUTING.md](https://github.com/ashuwhy/mcp-nap/blob/main/CONTRIBUTING.md) has the rest, with a few good places to start. If something broke, [open an issue](https://github.com/ashuwhy/mcp-nap/issues/new/choose).
+
+## License
+
+[MIT](https://github.com/ashuwhy/mcp-nap/blob/main/LICENSE)
