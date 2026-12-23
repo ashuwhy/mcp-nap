@@ -377,9 +377,13 @@ class Lazy:
             except (OSError, queue.Empty) as err:
                 if "id" in msg and "method" in msg:
                     with self.lock:
+                        # A call that left in_flight was answered by pump_child when the
+                        # server died. initialize is never in there.
+                        owed = msg["method"] == "initialize" or msg["id"] in self.in_flight
                         self.in_flight.discard(msg["id"])
-                    self.send_client({"jsonrpc": "2.0", "id": msg["id"], "error": {
-                        "code": -32603, "message": "could not start MCP server: %s" % err}})
+                    if owed:
+                        self.send_client({"jsonrpc": "2.0", "id": msg["id"], "error": {
+                            "code": -32603, "message": "could not start MCP server: %s" % err}})
         if self.child:
             kill(self.child)
         if self.login:

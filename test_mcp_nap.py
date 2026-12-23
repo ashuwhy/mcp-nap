@@ -444,6 +444,18 @@ class CachedToolList(unittest.TestCase):
         reply = session.reply("tools/call", {"name": "createDraft", "arguments": {"to": "a"}})
         self.assertIn("JSONDecodeError", reply["error"]["message"])
 
+    def test_call_that_finds_the_server_broken_is_answered_once(self):
+        self.ship(DRAFT_V1)
+        self.first_run()
+        with open(self.tools_file, "w") as f:
+            f.write("half a build")
+        session = self.open()
+        first = session.reply("tools/call", {"name": "createDraft", "arguments": {"to": "a"}})
+        # Two threads can answer, so wait for both to be done before counting.
+        session.close()
+        late = [m for m in session.inbox.queue if m.get("id") == first["id"]]
+        self.assertEqual(late, [])
+
 
 class IdleStop(unittest.TestCase):
     def setUp(self):
