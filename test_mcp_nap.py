@@ -1072,6 +1072,18 @@ class WrapUnwrap(unittest.TestCase):
         self.assertEqual(args[args.index("--idle") + 1], "0")
         self.assertLess(args.index("--idle"), args.index("--"))
 
+    def test_a_copy_in_any_uv_cache_is_never_written_to_the_config(self):
+        # UV_CACHE_DIR can put the cache anywhere, and uv may delete what is in it.
+        script = os.path.join(self.home, "elsewhere", "archive-v0", "M4Oec50", "bin", "mcp-nap")
+        os.makedirs(os.path.dirname(script))
+        shutil.copy(NAP, script)
+        self.write_config({"files": {"command": "npx", "args": ["-y", "@scope/files"]}})
+        subprocess.run([sys.executable, script, "wrap"], env=self.env, check=True,
+                       stdout=subprocess.DEVNULL, timeout=60)
+        entry = self.servers()["files"]
+        self.assertNotIn("archive-v0", " ".join([entry["command"]] + entry["args"]))
+        self.assertEqual(entry["args"][0], "mcp-nap")
+
     def test_wrapping_twice_changes_nothing_the_second_time(self):
         self.write_config(self.mixed_servers())
         self.nap("wrap")
