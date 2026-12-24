@@ -79,7 +79,7 @@ Claude Code can remind you. Add this to `~/.claude/settings.json`, next to any h
 }
 ```
 
-A new session then says so when a server was added since the last wrap, in any of the three clients. It changes nothing, and stays quiet about servers you left out of `wrap`.
+A new session then says so when a server was added since the last wrap, in any client you have wrapped before. It changes nothing, and stays quiet about servers you left out of `wrap`.
 
 ### One client or a few servers
 
