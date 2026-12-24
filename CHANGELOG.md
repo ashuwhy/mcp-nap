@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.4.0 - 2026-12-25
+
+- New `doctor` command lists the MCP servers running now, how many copies, and the memory they hold. It changes nothing.
+- New `remind` command, for a Claude Code hook, says when a server was added since the last wrap.
+- Pings, cancels and cached lists are answered while a server is starting, and closing the client during a start ends it promptly.
+- Two servers with the same name and different commands keep a cache each.
+- `setup`, `doctor` and `--help` show the logo at a terminal. Piped output has none of it.
+- The source package no longer picks up README and LICENSE files from other folders.
+
 ## 0.3.0 - 2026-12-24
 
 - mcp-nap is now a native program. A sleeping server costs about 2 MB instead of 22, and Python is no longer needed to run it.
