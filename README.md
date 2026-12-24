@@ -19,36 +19,38 @@ It saves memory, not tokens: the model sees the same tool list either way. It's 
 
 ## Install
 
+```bash
+uvx mcp-nap setup
+```
+
+It finds your Claude Code, Cursor and VS Code servers, shows what would change and asks before it touches anything. On yes it installs mcp-nap with `uv tool install`, backs up each config and wraps every stdio server in it. Then restart the client, the exact step is under [Clients](#clients). `mcp-nap setup --undo` puts it all back.
+
+No uv? [Install it](https://docs.astral.sh/uv/getting-started/installation/), or use `pipx install mcp-nap && mcp-nap setup`.
+
 ### Let Claude do it
 
-Copy this, paste it into Claude Code and answer its question. It works in Cursor and VS Code chat too.
+Paste this into Claude Code, Cursor or VS Code chat:
 
 ```text
 Set up mcp-nap for me: https://github.com/ashuwhy/mcp-nap
 It keeps my MCP servers asleep until one is needed, so they stop using my RAM.
 
 1. Run `uv tool install mcp-nap`. If I don't have uv, install it first from https://docs.astral.sh/uv. If mcp-nap is not found afterwards, run `uv tool update-shell` and open a new shell.
-2. Show me the names of my MCP servers that have a "command", and ask which ones to wrap. Never show me or print any keys or env values.
-3. Run `mcp-nap wrap NAME...` with the ones I pick. Wrap Playwright and other browser servers in a separate run with `--idle 0`, or they lose their open browser. For Cursor add `--client cursor`, for VS Code add `--client vscode`. Don't edit the config files yourself.
-4. Tell me in simple words what changed, what I have to restart, and that `mcp-nap unwrap` (with the same --client) puts it all back.
+2. Run `mcp-nap setup`. It only shows what would change. Show me that and ask if I want all of it. Never print any keys or env values, and don't edit the config files yourself.
+3. If I say yes, run `mcp-nap setup --yes`. If I want only some, run `mcp-nap wrap NAME...`, with `--client cursor` or `--client vscode` for those two.
+4. Tell me in simple words what changed, what I have to restart, and that `mcp-nap setup --undo` puts it all back.
 ```
 
-### Or run it yourself
+### One client or a few servers
 
 ```bash
-uv tool install mcp-nap        # or: pipx install mcp-nap
-mcp-nap wrap                   # Claude Code
-mcp-nap wrap --client cursor   # Cursor
-mcp-nap wrap --client vscode   # VS Code
+mcp-nap wrap                         # every Claude Code server
+mcp-nap wrap playwright shadcn       # only these
+mcp-nap wrap --client cursor         # or --client vscode
+mcp-nap wrap --dry-run               # say what would change, and stop
 ```
 
-Then restart the client. The exact step for each one is under [Clients](#clients).
-
-`wrap` saves a backup of that client's config, prints where it is, and rewrites every stdio server in it to run through mcp-nap. Name servers to wrap only those: `mcp-nap wrap playwright shadcn`. `mcp-nap unwrap` [puts it all back](#undo).
-
-Playwright and other servers that hold state lose it at the 10-minute stop. Wrap those with `--idle 0`, see [Servers that keep state](#servers-that-keep-state).
-
-`uvx mcp-nap wrap` works too, but uvx stays running next to every wrapped server, so each one costs 56 MB instead of 22 MB, and the config gets no fixed version.
+A server that looks like it drives a browser (Playwright, Puppeteer, Chrome DevTools) is wrapped with `--idle 0`: it still sleeps until its first call, then stays on so it keeps its page. Other servers that hold state need that flag from you, see [Servers that keep state](#servers-that-keep-state).
 
 ## What it saves
 
@@ -129,10 +131,10 @@ If the server's command or its entry script changes, the cache is refilled on th
 
 ## Servers that keep state
 
-A server that holds state between calls loses it when it stops. Playwright's open browser is the common one. Keep those running for the life of the session with `--idle 0`:
+A server that holds state between calls loses it when it stops. `wrap` and `setup` keep browser servers on after their first call. For any other server that holds state, say so with `--idle 0`:
 
 ```bash
-mcp-nap unwrap playwright && mcp-nap wrap playwright --idle 0
+mcp-nap unwrap notebook && mcp-nap wrap notebook --idle 0
 ```
 
 `--idle N` sets any other timeout in seconds.
@@ -151,7 +153,8 @@ Some servers keep an OAuth token that dies on a schedule, and every call then fa
 ## Undo
 
 ```bash
-mcp-nap unwrap                   # or: unwrap --client cursor, unwrap --client vscode
+mcp-nap setup --undo             # every client
+mcp-nap unwrap                   # Claude Code only, or --client cursor, --client vscode
 ```
 
 That puts every wrapped server back as it was. Env edits you made to a wrapped entry after `wrap` are kept. Or quit the client and copy the backup back over the config. `wrap` printed its path; it sits next to the config as `.claude.json.mcp-nap-<date>-<time>` or `mcp.json.mcp-nap-<date>-<time>`.

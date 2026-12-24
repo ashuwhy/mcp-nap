@@ -518,11 +518,13 @@ def kill(proc):
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-USAGE = """usage: mcp-nap wrap [NAME...] [--idle SECONDS] [--client cursor|vscode]
-       mcp-nap unwrap [NAME...] [--client cursor|vscode]
+USAGE = """usage: mcp-nap setup [--undo] [--yes]
+       mcp-nap wrap [NAME...] [--idle SECONDS] [--client cursor|vscode] [--dry-run]
+       mcp-nap unwrap [NAME...] [--client cursor|vscode] [--dry-run]
        mcp-nap <name> [--idle SECONDS] [--reauth ARG] -- <command> [args...]
 
---idle defaults to 600 seconds; 0 never stops the server. Without --client, wrap and
+setup shows what it would wrap in Claude Code, Cursor and VS Code, and asks first.
+--idle defaults to 600 seconds, or to 0 for a browser server; 0 never stops it. Without --client, wrap and
 unwrap edit Claude Code's user servers through `claude mcp`."""
 
 if sys.platform == "darwin":
@@ -585,10 +587,7 @@ def own_command():
 
 
 def claude_mcp(*args):
-    claude = on_path("claude")
-    if not claude:
-        sys.exit("mcp-nap: no `claude` on PATH; it edits the config so live sessions don't clobber it")
-    done = subprocess.run([claude, "mcp", args[0], "-s", "user", *args[1:]],
+    done = subprocess.run([on_path("claude"), "mcp", args[0], "-s", "user", *args[1:]],
                           capture_output=True, text=True)
     if done.returncode != 0:
         raise OSError((done.stderr or done.stdout).strip())
@@ -604,6 +603,19 @@ def wrap_entry(name, entry, idle):
         elif key != "args":
             wrapped[key] = value
     return wrapped
+
+
+def holds_browser(entry):
+    """Stopped after a quiet spell, these would lose the page they have open."""
+    return bool(re.search("playwright|puppeteer|selenium|chrome|browser",
+                          " ".join([entry["command"]] + entry.get("args", [])).lower()))
+
+
+def note_browsers(command, idle, changed, servers):
+    kept = [name for name in changed if holds_browser(servers[name])]
+    if command == "wrap" and idle is None and kept:
+        print("%s: holds a browser, so it stays on after its first call (--idle 0)"
+              % ", ".join(kept))
 
 
 def unwrap_entry(entry, start, backups):
@@ -683,66 +695,88 @@ def option(argv, flag):
     return value
 
 
+def refuse_options(command, words):
+    unknown = [word for word in words if word.startswith("-")]
+    if unknown:
+        sys.exit("mcp-nap: %s has no option %s" % (command, unknown[0]))
+
+
+def load(client):
+    """A client's config file: its path, its servers, and what is needed to write it back."""
+    if client is None:
+        path = config_path()
+        try:
+            with open(path, encoding="utf-8") as f:
+                return path, json.load(f).get("mcpServers", {}), None, None
+        except FileNotFoundError:
+            sys.exit("mcp-nap: no Claude Code config at " + path)
+    path = os.path.expanduser(CLIENTS[client][0])
+    try:
+        with open(path, encoding="utf-8", newline="") as f:
+            text = f.read()
+        config = json.loads(text)
+    except FileNotFoundError:
+        sys.exit("mcp-nap: no %s config at %s" % (client, path))
+    except ValueError as err:
+        sys.exit("mcp-nap: left %s as it is: not plain JSON, and any comments or "
+                 "trailing commas would be lost on the way back out (%s)" % (path, err))
+    if not isinstance(config, dict):
+        sys.exit("mcp-nap: left %s as it is: not a JSON object" % path)
+    return path, config.get(CLIENTS[client][1], {}), config, text
+
+
+def choose(command, path, key, servers, names, idle):
+    """The new entry of every server that wrap or unwrap would change, and why it would leave
+    the others alone."""
+    changed, left = {}, {}
+    for name in names or servers:
+        entry = servers[name]
+        if not is_stdio(entry):
+            left[name] = "%s server" % entry.get("type", "url")
+            continue
+        if command == "wrap" and entry.get("sandboxEnabled"):
+            # VS Code's sandbox lets a server write only its allowWrite paths, ~/.npm and
+            # its cwd, so mcp-nap inside it could not write its cache.
+            left[name] = "sandboxed, and the sandbox would not let mcp-nap write its cache"
+            continue
+        tool, start = runner(entry)
+        if command == "wrap" and tool:
+            left[name] = "already runs through " + tool
+        elif command == "wrap":
+            changed[name] = wrap_entry(
+                name, entry, "0" if idle is None and holds_browser(entry) else idle)
+        elif tool == "mcp-nap":
+            changed[name] = unwrap_entry(entry, start, saved_entries(path, key, name))
+        elif names:
+            left[name] = "not run by mcp-nap"
+    return changed, left
+
+
 def rewrite(command, argv):
     idle = option(argv, "--idle")
     client = option(argv, "--client")
     if client and client not in CLIENTS:
         sys.exit("mcp-nap: --client takes " + " or ".join(CLIENTS))
-    unknown = [arg for arg in argv if arg.startswith("-")]
-    if unknown:
-        sys.exit("mcp-nap: %s has no option %s" % (command, unknown[0]))
-    key = "mcpServers"
-    if client:
-        path = os.path.expanduser(CLIENTS[client][0])
-        key = CLIENTS[client][1]
-        try:
-            with open(path, encoding="utf-8", newline="") as f:
-                text = f.read()
-            config = json.loads(text)
-        except FileNotFoundError:
-            sys.exit("mcp-nap: no %s config at %s" % (client, path))
-        except ValueError as err:
-            sys.exit("mcp-nap: left %s as it is: not plain JSON, and any comments or "
-                     "trailing commas would be lost on the way back out (%s)" % (path, err))
-        if not isinstance(config, dict):
-            sys.exit("mcp-nap: left %s as it is: not a JSON object" % path)
-        servers = config.get(key, {})
-    else:
-        path = config_path()
-        try:
-            with open(path, encoding="utf-8") as f:
-                servers = json.load(f).get("mcpServers", {})
-        except FileNotFoundError:
-            sys.exit("mcp-nap: no Claude Code config at " + path)
-    missing = [name for name in argv if name not in servers]
+    dry_run = "--dry-run" in argv
+    names = [arg for arg in argv if arg != "--dry-run"]
+    refuse_options(command, names)
+    path, servers, config, text = load(client)
+    missing = [name for name in names if name not in servers]
     if missing:
         where = "user-scoped MCP server" if client is None else "MCP server in " + path
         sys.exit("mcp-nap: no %s named %s" % (where, ", ".join(missing)))
-    wanted = argv or list(servers)
-    changed = {}
-    for name in wanted:
-        entry = servers[name]
-        if not is_stdio(entry):
-            print("left %s alone: %s server" % (name, entry.get("type", "url")))
-            continue
-        if command == "wrap" and entry.get("sandboxEnabled"):
-            # VS Code's sandbox lets a server write only its allowWrite paths, ~/.npm and
-            # its cwd, so mcp-nap inside it could not write its cache.
-            print("left %s alone: sandboxed, and the sandbox would not let mcp-nap write "
-                  "its cache" % name)
-            continue
-        tool, start = runner(entry)
-        if command == "wrap" and tool:
-            print("left %s alone: already runs through %s" % (name, tool))
-        elif command == "wrap":
-            changed[name] = wrap_entry(name, entry, idle)
-        elif tool == "mcp-nap":
-            changed[name] = unwrap_entry(entry, start, saved_entries(path, key, name))
-        elif argv:
-            print("left %s alone: not run by mcp-nap" % name)
+    key = CLIENTS[client][1] if client else "mcpServers"
+    changed, left = choose(command, path, key, servers, names, idle)
+    for name, why in left.items():
+        print("left %s alone: %s" % (name, why))
     if not changed:
         print("nothing to %s" % command)
         return
+    if dry_run:
+        print("would %s: %s" % (command, ", ".join(changed)))
+        return
+    if client is None and not on_path("claude"):
+        sys.exit("mcp-nap: no `claude` on PATH; it edits the config so live sessions don't clobber it")
     # Two runs inside one second get the same stamp; the first backup may be the only
     # copy of the file as it was, and unwrap reads it.
     stamp = backup = path + time.strftime(".mcp-nap-%Y%m%d-%H%M%S")
@@ -753,11 +787,12 @@ def rewrite(command, argv):
     shutil.copy2(path, backup)
     print("backup: " + backup)
     if client:
-        servers.update(changed)
         dumps_args, newline, end, exact = json_layout(text)
+        config[key] = {**servers, **changed}
         replace_file(path, (json.dumps(config, **dumps_args) + end).replace("\n", newline),
                      os.stat(path).st_mode)
         print("%sped: %s" % (command, ", ".join(changed)))
+        note_browsers(command, idle, changed, servers)
         if not exact:
             print("note: %s was laid out by hand, so it was reformatted; the backup has it "
                   "as it was." % path)
@@ -781,11 +816,86 @@ def rewrite(command, argv):
             sys.exit("mcp-nap: claude mcp add-json %s failed, put the old entry back: %s\n"
                      "The file before this run is %s" % (name, err, backup))
     print("%sped: %s" % (command, ", ".join(changed)))
+    note_browsers(command, idle, changed, servers)
     if passed:
         print("note: the servers after %s in %s changed order, because %s cannot be removed "
               "and re-added without losing its login. The order does not change how Claude "
               "Code runs them." % (names[first], path, ", ".join(passed)))
     print("Restart open Claude Code sessions to pick this up.")
+
+
+def setup(argv):
+    """wrap, or with --undo unwrap, for every client found here, after showing what changes."""
+    refuse_options("setup", [arg for arg in argv if arg not in ("--yes", "--undo")])
+    command = "unwrap" if "--undo" in argv else "wrap"
+    ready, looked = [], []
+    for client, title in ((None, "Claude Code"), ("cursor", "Cursor"), ("vscode", "VS Code")):
+        path = os.path.expanduser(CLIENTS[client][0]) if client else config_path()
+        looked.append(path)
+        if not os.path.exists(path):
+            continue
+        print("%s  %s" % (title, path))
+        try:
+            path, servers, _, _ = load(client)
+        except SystemExit as refused:
+            print("  " + str(refused))
+            continue
+        key = CLIENTS[client][1] if client else "mcpServers"
+        changed, left = choose(command, path, key, servers, [], None)
+        width = max(map(len, [*changed, *left]), default=0)
+        for name in changed:
+            print("  %-*s  %s" % (width, name, "back to its own command" if command == "unwrap"
+                                  else "sleeps until called, then stays on (it holds a browser)"
+                                  if holds_browser(servers[name])
+                                  else "sleeps until called, and again after 10 quiet minutes"))
+        for name, why in left.items():
+            print("  %-*s  left alone: %s" % (width, name, why))
+        if changed:
+            ready.append(client)
+        else:
+            print("  nothing to change")
+    if not any(map(os.path.exists, looked)):
+        print("No MCP client config found. Looked for:\n  " + "\n  ".join(looked))
+        return
+    if not ready:
+        return
+    print()
+    again = "mcp-nap setup --undo" if command == "unwrap" else "mcp-nap setup"
+    if "--yes" not in argv:
+        if not sys.stdin.isatty():
+            print("Nothing changed yet. To go ahead: %s --yes" % again)
+            return
+        if input("Go ahead? Each file is backed up first. [y/N] ").strip().lower() not in ("y", "yes"):
+            print("Nothing changed.")
+            return
+    nap = own_command()
+    by_uvx = nap[1:] == ["mcp-nap"]
+    if by_uvx and command == "wrap":
+        # uvx would stay running next to every server, so the config gets an installed copy.
+        nap = [install_with_uv()]
+    for client in ready:
+        args = ["--client", client] if client else []
+        if by_uvx and command == "wrap":
+            subprocess.run([*nap, command, *args], check=True)
+        else:
+            rewrite(command, args)
+        print(flush=True)
+    if command == "wrap":
+        # uvx puts its own copy on the PATH of what it runs.
+        folders = [f for f in os.environ.get("PATH", "").split(os.pathsep) if "archive-v" not in f]
+        found = shutil.which("mcp-nap", path=os.pathsep.join(folders))
+        if not found and len(nap) == 1:
+            print("mcp-nap is not on your PATH yet: `uv tool update-shell` adds it for new shells.")
+        print("To put it all back: %s setup --undo" % ("mcp-nap" if found else " ".join(nap)))
+
+
+def install_with_uv():
+    uv = on_path("uv") or "uv"
+    print("installing mcp-nap with uv tool install", flush=True)
+    subprocess.run([uv, "tool", "install", "--quiet", "mcp-nap>=" + __version__], check=True)
+    folder = subprocess.run([uv, "tool", "dir", "--bin"], capture_output=True, text=True,
+                            check=True).stdout.strip()
+    return os.path.join(folder, "mcp-nap.exe" if os.name == "nt" else "mcp-nap")
 
 
 def main(argv=None):
@@ -794,11 +904,17 @@ def main(argv=None):
         print("mcp-nap", __version__)
         return
     if argv[:1] in (["--help"], ["-h"]) or (
-            argv[:1] in (["wrap"], ["unwrap"]) and {"--help", "-h"} & set(argv[1:2])):
+            argv[:1] in (["setup"], ["wrap"], ["unwrap"]) and {"--help", "-h"} & set(argv[1:2])):
         print(USAGE)
         return
-    if argv[:1] in (["wrap"], ["unwrap"]) and "--" not in argv:
-        rewrite(argv[0], argv[1:])
+    if argv[:1] in (["setup"], ["wrap"], ["unwrap"]) and "--" not in argv:
+        try:
+            if argv[0] == "setup":
+                setup(argv[1:])
+            else:
+                rewrite(argv[0], argv[1:])
+        except (OSError, subprocess.CalledProcessError) as err:
+            sys.exit("mcp-nap: %s" % err)
         return
     if "--" not in argv or len(argv) < 3:
         sys.exit(USAGE)
