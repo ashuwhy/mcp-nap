@@ -1662,22 +1662,22 @@ class Terminal(unittest.TestCase):
     def shown(self, *args, columns=80, **env):
         import fcntl
         import pty
+        import select
         import struct
         import termios
         ours, theirs = pty.openpty()
         fcntl.ioctl(theirs, termios.TIOCSWINSZ, struct.pack("HHHH", 24, columns, 0, 0))
         proc = subprocess.Popen([NAP, *args], env={**self.env, **env}, stdin=subprocess.DEVNULL,
                                 stdout=theirs, stderr=theirs)
-        os.close(theirs)
         seen = b""
         while True:
-            try:
-                chunk = os.read(ours, 65536)
-            except OSError:  # Linux says EIO, not end of file, once the program is gone.
+            exited = proc.poll() is not None
+            if select.select([ours], [], [], 0.05)[0]:
+                seen += os.read(ours, 65536)
+            elif exited:
                 break
-            if not chunk:
-                break
-            seen += chunk
+        # Not before: macOS drops what is unread once nobody has this end open.
+        os.close(theirs)
         os.close(ours)
         self.assertEqual(proc.wait(30), 0, seen)
         return seen.decode().replace("\r\n", "\n")
