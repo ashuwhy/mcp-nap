@@ -19,7 +19,7 @@ NIGHT, MOON, AWAKE = "#1B1A4B", "#E9E6FF", "#FFB84D"
 MUTED_ON_LIGHT, MUTED_ON_DARK = "#72718F", "#9595A7"
 
 # the 1-session row of the README table (bench/measure.py)
-BARE_MB, NAP_MB = 948, 89
+BARE_MB, NAP_MB = 1124, 8
 
 # the lid is as heavy as the Bold hyphen it stands in for
 LID, LASH = 116, 84
@@ -102,7 +102,8 @@ def right(text, x, y, size, fill):
 
 
 def bar(y, mb, fill):
-    w, r = FULL * mb / BARE_MB, 4
+    w = FULL * mb / BARE_MB
+    r = min(4, w)
     return (f'<path fill="{fill}" d="M{AXIS} {y}h{w - r:.1f}a{r} {r} 0 0 1 {r} {r}v{ROW_H - 2 * r}'
             f'a{r} {r} 0 0 1 -{r} {r}h-{w - r:.1f}z"/>'), AXIS + w
 
@@ -147,7 +148,7 @@ def social():
         label("Your MCP servers sleep until you call a tool.", margin, 236, 31, MOON),
         label("Memory one session holds while idle, 4 MCP servers", margin, 340, 20, MUTED_ON_DARK),
         f'<g transform="translate({margin} 376) scale({scale})">{bars(MOON, MUTED_ON_DARK)}</g>',
-        label("uv tool install mcp-nap", margin, 566, 21, MUTED_ON_DARK),
+        label("uvx mcp-nap setup", margin, 566, 21, MUTED_ON_DARK),
     ]
     return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">'
             + "".join(parts) + "</svg>\n")

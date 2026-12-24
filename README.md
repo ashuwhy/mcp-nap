@@ -1,7 +1,7 @@
 <h1>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/wordmark-dark.svg">
-    <img src="assets/wordmark-light.svg" alt="mcp-nap" width="400">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ashuwhy/mcp-nap/main/assets/wordmark-dark.svg">
+    <img src="https://raw.githubusercontent.com/ashuwhy/mcp-nap/main/assets/wordmark-light.svg" alt="mcp-nap" width="400">
   </picture>
 </h1>
 
@@ -11,11 +11,13 @@ Your MCP servers sleep until you call a tool.
 [![tests](https://github.com/ashuwhy/mcp-nap/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/ashuwhy/mcp-nap/actions/workflows/test.yml)
 [![MIT license](https://img.shields.io/pypi/l/mcp-nap)](https://github.com/ashuwhy/mcp-nap/blob/main/LICENSE)
 
-<img src="assets/demo.webp" alt="Six MCP servers all running. mcp-nap sweeps across and puts them to sleep, then wakes only the one being used. Five sessions of four servers go from 3836 MB to 447 MB." width="800">
+<img src="https://raw.githubusercontent.com/ashuwhy/mcp-nap/main/assets/demo.webp" alt="Six MCP servers all running. mcp-nap sweeps across and puts them to sleep, then wakes only the one being used. Five sessions of four servers go from 3836 MB to 447 MB." width="800">
+
+<sub>Filmed with 0.2. Since 0.3 those five sessions hold 42 MB.</sub>
 
 Claude Code, Cursor and VS Code each start their own copies of every stdio MCP server long before anything calls one, and keep them running. mcp-nap stands in for each server, answers the client's startup requests from a cache, and starts the real server only when one of its tools is called. After 10 quiet minutes it stops it again.
 
-It saves memory, not tokens: the model sees the same tool list either way. It's one Python file with no dependencies.
+It saves memory, not tokens: the model sees the same tool list either way. It's one 600 KB program that holds about 2 MB per sleeping server.
 
 ## Install
 
@@ -57,17 +59,17 @@ A server that looks like it drives a browser (Playwright, Puppeteer, Chrome DevT
 Four `npx` servers (mui, shadcn, playwright, chrome-devtools), sitting idle on a 16 GB Mac:
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/chart-dark.svg">
-  <img src="assets/chart-light.svg" alt="Memory one session holds while idle with 4 MCP servers: 948 MB bare, 89 MB with mcp-nap" width="800">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ashuwhy/mcp-nap/main/assets/chart-dark.svg">
+  <img src="https://raw.githubusercontent.com/ashuwhy/mcp-nap/main/assets/chart-light.svg" alt="Memory one session holds while idle with 4 MCP servers: 1124 MB bare, 8 MB with mcp-nap" width="800">
 </picture>
 
 | open sessions | without | with mcp-nap |
 |---|---|---|
-| 1 | 948 MB | 89 MB |
-| 3 | 2635 MB | 268 MB |
-| 5 | 3836 MB | 447 MB |
+| 1 | 1124 MB | 8 MB |
+| 3 | 3365 MB | 25 MB |
+| 5 | 3984 MB | 42 MB |
 
-The price is the first call to a sleeping server: about half a second for three of these, 1.1 s for playwright. macOS was compressing memory during the 3 and 5 session runs, so the "without" numbers there read low. The full tables, the method and how to rerun it are in [bench/README.md](https://github.com/ashuwhy/mcp-nap/blob/main/bench/README.md).
+The price is the first call to a sleeping server: 0.6 to 1.1 s for three of these, and about a second on top of its usual time for playwright. macOS was compressing memory during the 3 and 5 session runs, so the "without" numbers there read low. The full tables, the method and how to rerun it are in [bench/README.md](https://github.com/ashuwhy/mcp-nap/blob/main/bench/README.md).
 
 ## Clients
 
@@ -89,7 +91,7 @@ Project `.cursor/mcp.json` files are not touched.
 
 ### VS Code
 
-Chat in VS Code 1.146 runs on the Copilot agent host, which starts a full set of servers for every chat session and keeps it until you delete the chat or quit. Archiving a chat doesn't stop its set. Opening an empty new chat starts one more, dropped after 5 minutes if you never type. Wrapped, every one of those copies is a sleeping 22 MB wrapper, and the real server runs only around a tool call.
+Chat in VS Code 1.146 runs on the Copilot agent host, which starts a full set of servers for every chat session and keeps it until you delete the chat or quit. Archiving a chat doesn't stop its set. Opening an empty new chat starts one more, dropped after 5 minutes if you never type. Wrapped, every one of those copies is a sleeping 2 MB wrapper, and the real server runs only around a tool call.
 
 `mcp-nap wrap --client vscode` edits the default profile's `mcp.json`: `~/Library/Application Support/Code/User/mcp.json` on macOS, `%APPDATA%\Code\User\mcp.json` on Windows, `~/.config/Code/User/mcp.json` on Linux (or under `$XDG_CONFIG_HOME`). Then:
 
@@ -124,7 +126,7 @@ If the server's command or its entry script changes, the cache is refilled on th
 
 ## What sleeping costs
 
-- The first call after a stop waits for the server to start, about half a second for the npx servers above.
+- The first call after a stop waits for the server to start, about a second for the npx servers above.
 - No completions while asleep: `completion/complete` gets an empty list until something wakes the server.
 - No resource updates while asleep. Subscriptions are kept and passed on at the next start, but nothing is running to notice a change in between.
 - State the server holds dies at the stop, below.
@@ -165,8 +167,8 @@ They are left alone in every client. For Claude Code, mcp-nap edits the config t
 
 ## Limits
 
-- macOS, Linux and Windows. The numbers above are from macOS. On Linux (a Debian container, node 22, Python 3.11) the tests pass and one `bench/measure.py --sessions 1 --reps 1` run gave 841 MB bare against 42 MB with `uv tool install`.
-- On Windows 11 (arm64, Python 3.9 and 3.13, node 22) the tests pass, and a wrapped `npx` filesystem server starts on the first tool call and leaves no `cmd.exe` or `node.exe` behind after the idle stop, after the session closes, or after the wrapper is killed. Not yet tried there: `wrap` against a real Claude Code install, and Claude Code starting the `mcp-nap` console script. If `claude` is npm's `claude.cmd`, cmd.exe may expand a `%NAME%` inside an env value as `wrap` passes it through.
+- macOS, Linux and Windows, each on x86-64 and arm64. The numbers above are from macOS.
+- On Windows the tests pass. Not yet tried there: `wrap` against a real Claude Code install.
 - `--client cursor` and `--client vscode` were run against the real apps on macOS only. Their tests pass on Linux and Windows too.
 - Stdio servers only.
 - Without `--client`, `wrap` needs the `claude` CLI on PATH.
@@ -174,7 +176,7 @@ They are left alone in every client. For Claude Code, mcp-nap edits the config t
 
 ## Contributing
 
-`python3 -m unittest` runs the tests, nothing to install. [CONTRIBUTING.md](https://github.com/ashuwhy/mcp-nap/blob/main/CONTRIBUTING.md) has the rest, with a few good places to start. If something broke, [open an issue](https://github.com/ashuwhy/mcp-nap/issues/new/choose).
+`cargo build && python3 -m unittest` runs the tests. [CONTRIBUTING.md](https://github.com/ashuwhy/mcp-nap/blob/main/CONTRIBUTING.md) has the rest, with a few good places to start. If something broke, [open an issue](https://github.com/ashuwhy/mcp-nap/issues/new/choose).
 
 ## License
 
