@@ -105,14 +105,14 @@ DOCS_V2 = {"resources": [{"uri": "file:///readme.md", "name": "readme"},
 class Session:
     """One client connection to mcp-nap; messages that are not the awaited reply pile up in notes."""
 
-    def __init__(self, home, cmd, opts=(), xdg_cache=None, doomed_cwd=None):
+    def __init__(self, home, cmd, opts=(), xdg_cache=None, doomed_cwd=None, under=()):
         env = {k: v for k, v in os.environ.items() if k != "XDG_CACHE_HOME"}
         env["HOME"] = home
         # expanduser reads USERPROFILE on Windows.
         env["USERPROFILE"] = home
         if xdg_cache:
             env["XDG_CACHE_HOME"] = xdg_cache
-        self.proc = subprocess.Popen([NAP, "stand-in", *opts, "--"] + cmd,
+        self.proc = subprocess.Popen([*under, NAP, "stand-in", *opts, "--"] + cmd,
                                      stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, encoding="utf-8", env=env,
                                      cwd=doomed_cwd)
@@ -938,17 +938,20 @@ class ClosedStderr(unittest.TestCase):
 
 class Help(unittest.TestCase):
     def test_help_prints_usage_and_the_idle_default(self):
-        for args in (["--help"], ["-h"], ["wrap", "--help"], ["unwrap", "-h"], ["setup", "--help"]):
+        for args in (["--help"], ["-h"], ["wrap", "--help"], ["unwrap", "-h"], ["setup", "--help"],
+                     ["doctor", "--help"]):
             with self.subTest(args=args):
                 run = subprocess.run([NAP, *args], capture_output=True,
                                      text=True, timeout=30)
                 self.assertEqual(run.returncode, 0, run.stderr)
                 self.assertIn("mcp-nap wrap", run.stdout)
+                self.assertIn("mcp-nap doctor", run.stdout)
                 self.assertIn("600", run.stdout)
 
     def test_bad_options_are_one_line_and_not_a_traceback(self):
         for args in (["wrap", "--idle"], ["wrap", "--idle", "soon"], ["wrap", "--idle", "-5"],
                      ["wrap", "--client"], ["wrap", "--frobnicate"], ["setup", "--frobnicate"],
+                     ["doctor", "--frobnicate"],
                      ["files", "--idle", "soon", "--", "npx"], ["files", "--reauth", "--", "npx"]):
             with self.subTest(args=args):
                 run = subprocess.run([NAP, *args], capture_output=True,
@@ -1680,6 +1683,133 @@ class VSCodeWrap(unittest.TestCase):
         run = self.nap("wrap", "--client", "vscode")
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn("--", self.vscode_config()["servers"]["files"]["args"])
+
+
+class Doctor(unittest.TestCase):
+    setUp = VSCodeWrap.setUp
+    write_config = WrapUnwrap.write_config
+    write_cursor = CursorWrap.write_cursor
+    write_vscode = VSCodeWrap.write_vscode
+
+    def doctor(self):
+        run = subprocess.run([NAP, "doctor"], env=self.env, capture_output=True,
+                             encoding="utf-8", timeout=120)
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+        return run.stdout
+
+    def files_under_home(self):
+        return sorted(os.path.join(folder, name)
+                      for folder, _, names in os.walk(self.home) for name in names)
+
+    def test_each_client_gets_its_servers_and_no_file_is_written(self):
+        self.write_config({"notes ü": {"command": "npx", "args": ["-y", "@example/notes-doctor"]},
+                           "remote": {"type": "http", "url": "https://mcp.example.com/mcp"}})
+        self.write_cursor(json.dumps({"mcpServers": {
+            "files": {"command": "npx", "args": ["-y", "@example/files-doctor"]}}}))
+        before = self.files_under_home()
+        shown = self.doctor()
+        self.assertEqual(self.files_under_home(), before)
+        self.assertIn("Claude Code  ~%s.claude.json\n" % os.sep, shown)
+        self.assertRegex(shown, r"notes ü +not running")
+        self.assertRegex(shown, r"files +not running")
+        self.assertIn("VS Code  no mcp.json\n", shown)
+        self.assertNotIn("remote", shown)
+        self.assertNotIn(self.home, shown)
+
+    def test_no_command_line_or_env_value_is_shown(self):
+        secret = {"command": "npx", "env": {"TOKEN": "ghp_abc"},
+                  "args": ["-y", "@example/x-doctor", "--api-key=sk-live-123", "sk-live-456"]}
+        self.write_config({"files": secret})
+        # A copy of it that runs, so its command line is in the process table too.
+        line = [sys.executable, "-c", "import sys; sys.stdin.read()", "npx", *secret["args"]]
+        self.write_cursor(json.dumps({"mcpServers": {
+            "live": {"command": line[0], "args": line[1:], "env": secret["env"]}}}))
+        copy = subprocess.Popen(line, stdin=subprocess.PIPE)
+        self.addCleanup(copy.communicate)
+        shown = self.doctor()
+        self.assertRegex(shown, r"Total: \d+ cop")
+        for word in ("ghp_abc", "sk-live", "x-doctor", "npx", "sys.stdin", sys.executable):
+            self.assertNotIn(word, shown)
+
+    def test_odd_configs_are_a_line_each(self):
+        self.write_vscode('{"servers": {"a": "sk-live-123"}} // mine')
+        self.write_cursor(json.dumps({"mcpServers": {
+            "text": "sk-live-123", "words": {"command": "npx", "args": "sk-live-123"},
+            "number": {"command": 5}, "flags": {"command": "npx", "args": ["-y"]}}}))
+        with open(self.config, "w") as f:
+            json.dump({"mcpServers": [], "projects": {"/a": "x", "/b": {"mcpServers": 1}}}, f)
+        shown = self.doctor()
+        self.assertRegex(shown, r"VS Code  \S.*mcp.json is not plain JSON")
+        for name in ("text", "words", "number"):
+            self.assertRegex(shown, name + r" +not an entry")
+        self.assertRegex(shown, r"flags +cannot be told")
+        self.assertNotIn("sk-live", shown)
+        with open(self.config, "w") as f:
+            f.write('"sk-live-123"')
+        self.write_cursor("[]")
+        shown = self.doctor()
+        self.assertEqual(shown.count("is not plain JSON"), 3)
+        self.assertNotIn("sk-live", shown)
+
+    def test_a_server_named_doctor_still_runs(self):
+        run = subprocess.run([NAP, "doctor", "--", sys.executable, "-c", "pass"], env=self.env,
+                             input="", capture_output=True, text=True, timeout=60)
+        self.assertNotIn("Total", run.stdout)
+        self.assertNotIn("Next", run.stdout)
+
+
+@unittest.skipIf(os.name == "nt", "needs bash to stand in for the client")
+class DoctorOnLiveServers(unittest.TestCase):
+    ship = CachedToolList.ship
+    first_run = CachedToolList.first_run
+    doctor = Doctor.doctor
+
+    def setUp(self):
+        CachedToolList.setUp(self)
+        self.env = {**os.environ, "HOME": self.home}
+        for name in ("CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME"):
+            self.env.pop(name, None)
+        # A process that ps shows as claude, which starts what follows and waits for it.
+        claude = os.path.join(self.home, "claude")
+        os.symlink("/bin/bash", claude)
+        self.claude = [claude, "-c", '"$@"; exit', "-"]
+
+    def open(self, under=()):
+        session = Session(self.home, self.cmd, under=under)
+        self.addCleanup(session.close)
+        return session
+
+    def configure(self, command, args):
+        with open(os.path.join(self.home, ".claude.json"), "w") as f:
+            json.dump({"mcpServers": {"stand-in": {"command": command, "args": args}}}, f)
+
+    def test_a_wrapped_server_reads_asleep_and_after_a_call_awake(self):
+        self.ship(DRAFT_V1)
+        self.first_run()
+        self.configure(NAP, ["stand-in", "--", *self.cmd])
+        session = self.open(self.claude)
+        self.assertRegex(self.doctor(), r"stand-in +1 copy +asleep +\S+ MB")
+        session.call("createDraft")
+        self.assertRegex(self.doctor(), r"stand-in +1 copy +awake +\d+ MB")
+
+    def test_a_bare_server_is_named_and_outlives_its_client_as_left_behind(self):
+        self.ship(DRAFT_V1)
+        self.configure(self.cmd[0], self.cmd[1:])
+        client = subprocess.Popen([*self.claude, *self.cmd], stdin=subprocess.PIPE)
+        self.addCleanup(client.communicate)
+        log = os.path.join(self.home, "received.log")
+        deadline = time.time() + 15
+        while not (os.path.exists(log) and os.path.getsize(log)) and time.time() < deadline:
+            time.sleep(0.05)
+        with open(log) as f:
+            pid = json.loads(f.readline())["start"]
+        shown = self.doctor()
+        self.assertRegex(shown, r"stand-in +1 copy +bare +\d+ MB")
+        self.assertIn("mcp-nap setup", shown)
+        client.kill()
+        client.wait()
+        if sys.platform == "darwin":  # elsewhere some other process may adopt it
+            self.assertRegex(self.doctor(), r"stand-in +pids %d\n" % pid)
 
 
 if __name__ == "__main__":
