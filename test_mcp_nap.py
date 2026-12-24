@@ -635,6 +635,29 @@ class DeadServer(unittest.TestCase):
         self.assertNotIn("last week", message)
 
 
+    def test_server_that_refuses_initialize_is_an_error_and_not_a_crash(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = {k: v for k, v in os.environ.items() if k != "XDG_CACHE_HOME"}
+        env["HOME"] = env["USERPROFILE"] = tmp.name
+        # The 2026-07-28 spec has no initialize, and a server that speaks nothing older refuses it.
+        refuses = ("import json, sys\n"
+                   "for line in sys.stdin:\n"
+                   "    msg = json.loads(line)\n"
+                   "    if 'id' in msg: print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'error':"
+                   " {'code': -32022, 'message': 'Unsupported protocol version',"
+                   " 'data': {'supported': ['2026-07-28']}}}), flush=True)\n")
+        lines = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+                 {"jsonrpc": "2.0", "id": 2, "method": "ping"}]
+        run = subprocess.run([sys.executable, NAP, "modern", "--", sys.executable, "-c", refuses],
+                             input="".join(json.dumps(m) + "\n" for m in lines),
+                             capture_output=True, encoding="utf-8", env=env, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        refused, pong = [json.loads(line) for line in run.stdout.splitlines()]
+        self.assertIn("Unsupported protocol version", refused["error"]["message"])
+        self.assertIn("2026-07-28", refused["error"]["message"])
+        self.assertEqual(pong["result"], {})
+
     def test_server_without_tools_still_opens(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
