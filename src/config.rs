@@ -16,14 +16,14 @@ use crate::{option, seconds};
 
 type Entry = Map<String, Value>;
 
-struct Client {
+pub struct Client {
     name: Option<&'static str>,
-    title: &'static str,
+    pub title: &'static str,
     key: &'static str,
-    restart: &'static str,
+    pub restart: &'static str,
 }
 
-const CLAUDE: Client = Client {
+pub const CLAUDE: Client = Client {
     name: None,
     title: "Claude Code",
     key: "mcpServers",
@@ -32,7 +32,7 @@ const CLAUDE: Client = Client {
 // Clients whose config mcp-nap edits itself.
 // Cursor 3.29 starts a new copy of an edited server at once but leaves the old copy, and the one
 // a second window runs, on the old command until a toggle or quit.
-const CURSOR: Client = Client {
+pub const CURSOR: Client = Client {
     name: Some("cursor"),
     title: "Cursor",
     key: "mcpServers",
@@ -43,7 +43,7 @@ const CURSOR: Client = Client {
 // VS Code 1.129 chat reads the default profile's mcp.json, not ~/.copilot/mcp-config.json. In
 // 1.146 the Copilot agent host behind chat sees an edit on the next message, drops the session
 // and starts every server again on the new command.
-const VSCODE: Client = Client {
+pub const VSCODE: Client = Client {
     name: Some("vscode"),
     title: "VS Code",
     key: "servers",
@@ -52,7 +52,7 @@ const VSCODE: Client = Client {
 };
 
 impl Client {
-    fn path(&self) -> PathBuf {
+    pub fn path(&self) -> PathBuf {
         let set = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
         match self.name {
             None => set("CLAUDE_CONFIG_DIR").unwrap_or_else(home).join(".claude.json"),
@@ -81,14 +81,14 @@ pub fn say(line: &str) {
 }
 
 /// A client's config file, whole, and as it was written.
-struct Config {
+pub struct Config {
     path: PathBuf,
-    text: String,
+    pub text: String,
     whole: Entry,
-    servers: Entry,
+    pub servers: Entry,
 }
 
-fn load(client: &Client) -> Result<Config, String> {
+pub fn load(client: &Client) -> Result<Config, String> {
     let path = client.path();
     let text = fs::read_to_string(&path).map_err(|err| match (err.kind(), client.name) {
         (io::ErrorKind::NotFound, None) => format!("no Claude Code config at {}", path.display()),
@@ -122,7 +122,7 @@ fn load(client: &Client) -> Result<Config, String> {
 }
 
 /// The command and arguments of a stdio server, None for any other kind.
-fn stdio_words(entry: &Value) -> Option<Vec<String>> {
+pub fn stdio_words(entry: &Value) -> Option<Vec<String>> {
     if entry.get("type").is_some_and(|kind| kind != "stdio") {
         return None;
     }
@@ -136,7 +136,7 @@ fn stdio_words(entry: &Value) -> Option<Vec<String>> {
 }
 
 /// Which wrapper runs a server (mcp-nap or mcp-lazy) and the words of the server's own command.
-fn runner(words: &[String]) -> Option<(&'static str, &[String])> {
+pub fn runner(words: &[String]) -> Option<(&'static str, &[String])> {
     // python3 mcp_nap.py, uvx mcp-nap@0.1.0 and a bare mcp-nap all name it in the first two.
     for (i, word) in words.iter().take(2).enumerate() {
         let file = word.rsplit(['/', '\\']).next().unwrap_or_default();
@@ -233,13 +233,13 @@ fn saved_entries(path: &Path, key: &str, name: &str) -> Vec<Value> {
 
 /// The new entry of every server that wrap or unwrap would change, and why it would leave the
 /// others alone.
-struct Choice {
-    changed: Vec<(String, Value)>,
+pub struct Choice {
+    pub changed: Vec<(String, Value)>,
     left: Vec<(String, String)>,
     browsers: Vec<String>,
 }
 
-fn choose(command: &str, client: &Client, config: &Config, names: &[String], idle: Option<u64>) -> Choice {
+pub fn choose(command: &str, client: &Client, config: &Config, names: &[String], idle: Option<u64>) -> Choice {
     let mut choice = Choice { changed: Vec::new(), left: Vec::new(), browsers: Vec::new() };
     let wraps = command == "wrap";
     let all: Vec<String>;
