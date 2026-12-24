@@ -1,6 +1,7 @@
 [project]
 name = "mcp-nap"
-dynamic = ["version", "readme"]
+dynamic = ["version"]
+readme = "README.md"
 description = "Keeps stdio MCP servers asleep until a tool is called, so Claude Code, Cursor and VS Code stop holding idle copies."
 license = "MIT"
 license-files = ["LICENSE"]
@@ -14,9 +15,7 @@ classifiers = [
     "Operating System :: MacOS",
     "Operating System :: Microsoft :: Windows",
     "Operating System :: POSIX :: Linux",
-    "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
-    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Rust",
     "Topic :: Software Development",
 ]
 
@@ -25,32 +24,10 @@ Homepage = "https://github.com/ashuwhy/mcp-nap"
 Issues = "https://github.com/ashuwhy/mcp-nap/issues"
 Changelog = "https://github.com/ashuwhy/mcp-nap/releases"
 
-[project.scripts]
-mcp-nap = "mcp_nap:main"
-
-[tool.hatch.version]
-path = "mcp_nap.py"
-
-# PyPI shows the README without the repo next to it, so the image paths become
-# URLs at the release tag.
-[tool.hatch.metadata.hooks.fancy-pypi-readme]
-content-type = "text/markdown"
-
-[[tool.hatch.metadata.hooks.fancy-pypi-readme.fragments]]
-path = "README.md"
-
-[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
-pattern = '(src|srcset)="assets/'
-replacement = '\1="https://raw.githubusercontent.com/ashuwhy/mcp-nap/v$HFPR_VERSION/assets/'
-
-[tool.hatch.build.targets.wheel]
-only-include = ["mcp_nap.py"]
-
-# An allowlist: hatchling reads the repo's .gitignore but not the global one, so
-# untracked local folders would otherwise ship in the sdist.
-[tool.hatch.build.targets.sdist]
-only-include = ["mcp_nap.py", "test_mcp_nap.py", "bench/measure.py", "README.md", "LICENSE"]
+# The wheel carries the compiled program, so uv, pipx and pip install it without Rust.
+[tool.maturin]
+bindings = "bin"
 
 [build-system]
-requires = ["hatchling>=1.27", "hatch-fancy-pypi-readme>=23.2"]
-build-backend = "hatchling.build"
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"

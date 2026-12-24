@@ -1,0 +1,26 @@
+[package]
+name = "mcp-nap"
+version = "0.2.4"
+edition = "2024"
+rust-version = "1.88"
+description = "Keeps stdio MCP servers asleep until a tool is called, so Claude Code, Cursor and VS Code stop holding idle copies."
+license = "MIT"
+repository = "https://github.com/ashuwhy/mcp-nap"
+readme = "README.md"
+keywords = ["mcp", "claude-code", "cursor", "vscode", "memory"]
+categories = ["command-line-utilities", "development-tools"]
+include = ["src/**", "README.md", "LICENSE"]
+
+[dependencies]
+serde = { version = "1", default-features = false }
+# preserve_order and arbitrary_precision: a config goes back with its keys and numbers as written.
+serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order", "raw_value"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

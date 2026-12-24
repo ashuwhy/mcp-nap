@@ -1,6 +1,8 @@
 """Drives mcp-nap the way Claude Code does, against a stand-in stdio server.
 
-    python3 -m unittest
+    cargo build && python3 -m unittest
+
+MCP_NAP names another build to test, such as an installed one.
 
 Each test gets its own HOME and no XDG_CACHE_HOME, so the real cache is never touched.
 """
@@ -15,9 +17,10 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest import mock
 
-NAP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mcp_nap.py")
+EXE = ".exe" if sys.platform == "win32" else ""
+NAP = os.environ.get("MCP_NAP") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "target", "debug", "mcp-nap" + EXE)
 LIST_CHANGED = "notifications/tools/list_changed"
 
 # The tool list is read from argv[1] at startup, so rewriting that file between
@@ -26,7 +29,8 @@ LIST_CHANGED = "notifications/tools/list_changed"
 # and completions. Each start appends a line to starts.log beside it and its pid, then every
 # request it gets, to received.log; neither file is in the command, so neither expires the
 # cache. Like a node server it speaks raw UTF-8 whatever the locale. {"pages": [...]} in the
-# tools file sends the list a page at a time, and a call to "nobody" never gets a reply.
+# tools file sends the list a page at a time, {"error": ...} answers it with that error, and a
+# call to "nobody" never gets a reply.
 STAND_IN = r"""
 import json, os, sys
 sys.stdin.reconfigure(encoding="utf-8")
@@ -50,6 +54,9 @@ for line in sys.stdin:
                  "completions": {}} if lists else {"tools": {}})
         result = {"protocolVersion": "2025-06-18", "capabilities": caps,
                   "serverInfo": {"name": "stand-in", "version": "0"}}
+    elif msg["method"] == "tools/list" and "error" in tools:
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": tools["error"]}), flush=True)
+        continue
     elif msg["method"] == "tools/list":
         pages = tools["pages"] if isinstance(tools, dict) else [tools]
         page = int((msg.get("params") or {}).get("cursor", 0))
@@ -105,7 +112,7 @@ class Session:
         env["USERPROFILE"] = home
         if xdg_cache:
             env["XDG_CACHE_HOME"] = xdg_cache
-        self.proc = subprocess.Popen([sys.executable, NAP, "stand-in", *opts, "--"] + cmd,
+        self.proc = subprocess.Popen([NAP, "stand-in", *opts, "--"] + cmd,
                                      stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, encoding="utf-8", env=env,
                                      cwd=doomed_cwd)
@@ -307,6 +314,43 @@ class CachedToolList(unittest.TestCase):
         with open(path, "w") as f:
             json.dump(cache, f)
         self.assertEqual(len(self.open().request("tools/list")["tools"]), 2)
+
+    def test_failed_tool_list_does_not_replace_the_cached_one(self):
+        self.ship(DRAFT_V1, mtime=time.time() - 60)
+        self.first_run()
+        self.ship({"error": {"code": -32603, "message": "token expired"}}, mtime=time.time() - 60)
+        session = self.open()
+        session.call("createDraft")
+        self.assertEqual(session.list_changed_count(), 0)
+        self.assertEqual(len(session.request("tools/list")["tools"]), 1)
+        session.close()
+        self.assertEqual(len(self.open().request("tools/list")["tools"]), 1)
+
+    def test_text_cut_off_inside_an_emoji_is_passed_on(self):
+        # JavaScript writes half of a surrogate pair as \\ud83d, and strict parsers refuse that.
+        server = os.path.join(self.home, "cuts.py")
+        with open(server, "w") as f:
+            f.write(STAND_IN.replace("ensure_ascii=False", "ensure_ascii=True")
+                    .replace('"called " +', '"cut \\ud83d" +'))
+        self.ship(DRAFT_V1)
+        reply = self.open([sys.executable, server, self.tools_file]).call("createDraft", "off")
+        self.assertEqual(reply["content"][0]["text"], "cut \ud83doff")
+
+    @unittest.skipIf(sys.platform == "win32", "no SIGTERM")
+    def test_a_client_that_stopped_reading_can_still_end_it(self):
+        self.ship([{**DRAFT_V1[0], "description": "long " * 100000}])
+        self.first_run()
+        nap = subprocess.Popen([NAP, "stand-in", "--"] + self.cmd, stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, encoding="utf-8",
+                               env={**os.environ, "HOME": self.home, "XDG_CACHE_HOME": ""})
+        self.addCleanup(nap.stdout.close)
+        self.addCleanup(nap.stdin.close)
+        self.addCleanup(nap.kill)
+        nap.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + "\n")
+        nap.stdin.flush()
+        time.sleep(0.5)
+        nap.terminate()
+        self.assertEqual(nap.wait(5), 143)
 
     def test_cache_goes_under_xdg_cache_home_when_it_is_set(self):
         self.ship(DRAFT_V1)
@@ -607,7 +651,7 @@ class DeadServer(unittest.TestCase):
         env["HOME"] = env["USERPROFILE"] = tmp.name
         init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
         for attempt in range(5):
-            run = subprocess.run([sys.executable, NAP, "dead", "--", sys.executable, "-c", "pass"],
+            run = subprocess.run([NAP, "dead", "--", sys.executable, "-c", "pass"],
                                  input=json.dumps(init) + "\n", capture_output=True,
                                  encoding="utf-8", env=env, timeout=30)
             self.assertEqual(run.returncode, 0, run.stderr)
@@ -626,7 +670,7 @@ class DeadServer(unittest.TestCase):
         crash = ("Error: Cannot find module 'left-pad'\n" + "    at load (node:internal:1:1)\n" * 10
                  + "  code: 'MODULE_NOT_FOUND'\n}\n\nNode.js v26.15.0\n")
         init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
-        run = subprocess.run([sys.executable, NAP, "dead", "--", sys.executable, "-c",
+        run = subprocess.run([NAP, "dead", "--", sys.executable, "-c",
                               "import sys; sys.stdin.readline(); sys.exit(%r)" % crash],
                              input=json.dumps(init) + "\n", capture_output=True,
                              encoding="utf-8", env=env, timeout=30)
@@ -649,7 +693,7 @@ class DeadServer(unittest.TestCase):
                    " 'data': {'supported': ['2026-07-28']}}}), flush=True)\n")
         lines = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
                  {"jsonrpc": "2.0", "id": 2, "method": "ping"}]
-        run = subprocess.run([sys.executable, NAP, "modern", "--", sys.executable, "-c", refuses],
+        run = subprocess.run([NAP, "modern", "--", sys.executable, "-c", refuses],
                              input="".join(json.dumps(m) + "\n" for m in lines),
                              capture_output=True, encoding="utf-8", env=env, timeout=30)
         self.assertEqual(run.returncode, 0, run.stderr)
@@ -657,6 +701,28 @@ class DeadServer(unittest.TestCase):
         self.assertIn("Unsupported protocol version", refused["error"]["message"])
         self.assertIn("2026-07-28", refused["error"]["message"])
         self.assertEqual(pong["result"], {})
+
+    def test_call_to_a_server_that_now_refuses_initialize_says_why(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        server = os.path.join(tmp.name, "server.py")
+        tools = os.path.join(tmp.name, "tools.json")
+        with open(tools, "w") as f:
+            json.dump(DRAFT_V1, f)
+        with open(server, "w") as f:
+            f.write(STAND_IN)
+        Session(tmp.name, [sys.executable, server, tools]).close()
+        with open(server, "w") as f:
+            f.write("import json, sys\n"
+                    "for line in sys.stdin:\n"
+                    "    print(json.dumps({'jsonrpc': '2.0', 'id': json.loads(line)['id'],"
+                    " 'error': {'code': -32000, 'message': 'license ran out'}}), flush=True)\n")
+        os.utime(server, (1, 1))
+        session = Session(tmp.name, [sys.executable, server, tools])
+        self.addCleanup(session.close)
+        for _ in range(5):
+            reply = session.reply("tools/call", {"name": "createDraft", "arguments": {"to": "a"}})
+            self.assertIn("license ran out", reply["error"]["message"])
 
     def test_server_without_tools_still_opens(self):
         tmp = tempfile.TemporaryDirectory()
@@ -849,7 +915,7 @@ class ClosedStderr(unittest.TestCase):
         env["HOME"] = env["USERPROFILE"] = tmp.name
         read_end, write_end = os.pipe()
         os.close(read_end)
-        nap = subprocess.Popen([sys.executable, NAP, "chatty", "--", sys.executable, server],
+        nap = subprocess.Popen([NAP, "chatty", "--", sys.executable, server],
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=write_end,
                                encoding="utf-8", env=env)
         os.close(write_end)
@@ -870,38 +936,11 @@ class ClosedStderr(unittest.TestCase):
             self.assertIn("handling tools/call", log.read())
 
 
-class ProgramLookup(unittest.TestCase):
-    def test_windows_lookup_never_takes_a_program_from_the_working_directory(self):
-        # Claude Code starts servers in the project folder, which a cloned repo controls.
-        sys.path.insert(0, os.path.dirname(NAP))
-        self.addCleanup(sys.path.remove, os.path.dirname(NAP))
-        import mcp_nap
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        project, bin_dir = os.path.join(tmp.name, "project"), os.path.join(tmp.name, "bin")
-        for folder in (project, bin_dir):
-            os.mkdir(folder)
-            open(os.path.join(folder, "npx.cmd"), "w").close()
-        # Node ships a bash script named plain npx next to npx.cmd; CreateProcess can't run it.
-        open(os.path.join(bin_dir, "npx"), "w").close()
-        open(os.path.join(project, "planted.cmd"), "w").close()
-        self.addCleanup(os.chdir, os.getcwd())
-        os.chdir(project)
-        # A trailing ";" in PATHEXT is common after installers append to it.
-        for pathext in (".COM;.EXE;.BAT;.CMD", ".COM;.EXE;.BAT;.CMD;"):
-            env = {"PATH": os.pathsep.join(["", ".", bin_dir]), "PATHEXT": pathext}
-            with self.subTest(pathext=pathext), mock.patch.object(sys, "platform", "win32"), \
-                    mock.patch.dict(os.environ, env):
-                self.assertEqual(mcp_nap.on_path("npx"), os.path.join(bin_dir, "npx.cmd"))
-                self.assertEqual(mcp_nap.on_path("npx.cmd"), os.path.join(bin_dir, "npx.cmd"))
-                self.assertIsNone(mcp_nap.on_path("planted"))
-
-
 class Help(unittest.TestCase):
     def test_help_prints_usage_and_the_idle_default(self):
         for args in (["--help"], ["-h"], ["wrap", "--help"], ["unwrap", "-h"], ["setup", "--help"]):
             with self.subTest(args=args):
-                run = subprocess.run([sys.executable, NAP, *args], capture_output=True,
+                run = subprocess.run([NAP, *args], capture_output=True,
                                      text=True, timeout=30)
                 self.assertEqual(run.returncode, 0, run.stderr)
                 self.assertIn("mcp-nap wrap", run.stdout)
@@ -912,7 +951,7 @@ class Help(unittest.TestCase):
                      ["wrap", "--client"], ["wrap", "--frobnicate"], ["setup", "--frobnicate"],
                      ["files", "--idle", "soon", "--", "npx"], ["files", "--reauth", "--", "npx"]):
             with self.subTest(args=args):
-                run = subprocess.run([sys.executable, NAP, *args], capture_output=True,
+                run = subprocess.run([NAP, *args], capture_output=True,
                                      text=True, timeout=30)
                 self.assertNotEqual(run.returncode, 0)
                 self.assertRegex(run.stderr, r"^mcp-nap: .*--\w+.*\n$")
@@ -990,7 +1029,7 @@ class WrapUnwrap(unittest.TestCase):
             return json.load(f)["mcpServers"]
 
     def nap(self, *args):
-        return subprocess.run([sys.executable, NAP, *args], env=self.env,
+        return subprocess.run([NAP, *args], env=self.env,
                               capture_output=True, text=True, timeout=60)
 
     def claude_calls(self):
@@ -1097,15 +1136,24 @@ class WrapUnwrap(unittest.TestCase):
 
     def test_a_copy_in_any_uv_cache_is_never_written_to_the_config(self):
         # UV_CACHE_DIR can put the cache anywhere, and uv may delete what is in it.
-        script = os.path.join(self.home, "elsewhere", "archive-v0", "M4Oec50", "bin", "mcp-nap")
+        script = os.path.join(self.home, "elsewhere", "archive-v0", "M4Oec50", "bin", "mcp-nap" + EXE)
         os.makedirs(os.path.dirname(script))
         shutil.copy(NAP, script)
         self.write_config({"files": {"command": "npx", "args": ["-y", "@scope/files"]}})
-        subprocess.run([sys.executable, script, "wrap"], env=self.env, check=True,
+        subprocess.run([script, "wrap"], env=self.env, check=True,
                        stdout=subprocess.DEVNULL, timeout=60)
         entry = self.servers()["files"]
         self.assertNotIn("archive-v0", " ".join([entry["command"]] + entry["args"]))
         self.assertEqual(entry["args"][0], "mcp-nap")
+
+    def test_config_holding_half_an_emoji_is_still_wrapped(self):
+        self.write_config({"files": {"command": "npx", "args": ["-y", "@scope/files"]}})
+        with open(self.config) as f:
+            text = f.read().replace('"numStartups": 3', '"numStartups": 3, "draft": "a \\ud83d"')
+        with open(self.config, "w") as f:
+            f.write(text)
+        run = self.nap("wrap", "--dry-run")
+        self.assertIn("would wrap: files", run.stdout, run.stderr)
 
     def test_dry_run_names_the_servers_and_changes_nothing(self):
         before = self.write_config(self.mixed_servers())
@@ -1242,7 +1290,7 @@ class Setup(unittest.TestCase):
         return found
 
     def setup_command(self, *args):
-        run = subprocess.run([sys.executable, NAP, "setup", *args], env=self.env, input="",
+        run = subprocess.run([NAP, "setup", *args], env=self.env, input="",
                              capture_output=True, text=True, timeout=60)
         self.assertEqual(run.returncode, 0, run.stderr)
         return run.stdout
