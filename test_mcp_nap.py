@@ -105,7 +105,7 @@ DOCS_V2 = {"resources": [{"uri": "file:///readme.md", "name": "readme"},
 class Session:
     """One client connection to mcp-nap; messages that are not the awaited reply pile up in notes."""
 
-    def __init__(self, home, cmd, opts=(), xdg_cache=None, doomed_cwd=None, under=()):
+    def __init__(self, home, cmd, opts=(), xdg_cache=None, doomed_cwd=None, under=(), greet=True):
         env = {k: v for k, v in os.environ.items() if k != "XDG_CACHE_HOME"}
         env["HOME"] = home
         # expanduser reads USERPROFILE on Windows.
@@ -123,10 +123,11 @@ class Session:
         self.last_id = 0
         self.reader = threading.Thread(target=self.pump, daemon=True)
         self.reader.start()
-        self.initialized = self.request("initialize", {
-            "protocolVersion": "2025-06-18", "capabilities": {},
-            "clientInfo": {"name": "test", "version": "0"}})
-        self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        if greet:
+            self.initialized = self.request("initialize", {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "clientInfo": {"name": "test", "version": "0"}})
+            self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
     def pump(self):
         for line in self.proc.stdout:
@@ -660,21 +661,18 @@ class DeadServer(unittest.TestCase):
     def test_startup_error_names_the_cause_from_this_starts_log(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        env = {k: v for k, v in os.environ.items() if k != "XDG_CACHE_HOME"}
-        env["HOME"] = env["USERPROFILE"] = tmp.name
         cache = os.path.join(tmp.name, ".cache", "mcp-nap")
         os.makedirs(cache)
-        with open(os.path.join(cache, "dead.log"), "w") as log:
+        with open(os.path.join(cache, "stand-in.log"), "w") as log:
             log.write("Error: crash from last week\n")
         # Node prints the cause above ten stack frames, so a plain tail would miss it.
         crash = ("Error: Cannot find module 'left-pad'\n" + "    at load (node:internal:1:1)\n" * 10
                  + "  code: 'MODULE_NOT_FOUND'\n}\n\nNode.js v26.15.0\n")
-        init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
-        run = subprocess.run([NAP, "dead", "--", sys.executable, "-c",
-                              "import sys; sys.stdin.readline(); sys.exit(%r)" % crash],
-                             input=json.dumps(init) + "\n", capture_output=True,
-                             encoding="utf-8", env=env, timeout=30)
-        message = json.loads(run.stdout)["error"]["message"]
+        session = Session(tmp.name, [sys.executable, "-c",
+                                     "import sys; sys.stdin.readline(); sys.exit(%r)" % crash],
+                          greet=False)
+        self.addCleanup(session.close)
+        message = session.reply("initialize")["error"]["message"]
         self.assertIn("Cannot find module 'left-pad'", message)
         self.assertNotIn("last week", message)
 
@@ -682,8 +680,6 @@ class DeadServer(unittest.TestCase):
     def test_server_that_refuses_initialize_is_an_error_and_not_a_crash(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        env = {k: v for k, v in os.environ.items() if k != "XDG_CACHE_HOME"}
-        env["HOME"] = env["USERPROFILE"] = tmp.name
         # The 2026-07-28 spec has no initialize, and a server that speaks nothing older refuses it.
         refuses = ("import json, sys\n"
                    "for line in sys.stdin:\n"
@@ -691,16 +687,14 @@ class DeadServer(unittest.TestCase):
                    "    if 'id' in msg: print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'error':"
                    " {'code': -32022, 'message': 'Unsupported protocol version',"
                    " 'data': {'supported': ['2026-07-28']}}}), flush=True)\n")
-        lines = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
-                 {"jsonrpc": "2.0", "id": 2, "method": "ping"}]
-        run = subprocess.run([NAP, "modern", "--", sys.executable, "-c", refuses],
-                             input="".join(json.dumps(m) + "\n" for m in lines),
-                             capture_output=True, encoding="utf-8", env=env, timeout=30)
-        self.assertEqual(run.returncode, 0, run.stderr)
-        refused, pong = [json.loads(line) for line in run.stdout.splitlines()]
+        session = Session(tmp.name, [sys.executable, "-c", refuses], greet=False)
+        self.addCleanup(session.close)
+        refused = session.reply("initialize")
         self.assertIn("Unsupported protocol version", refused["error"]["message"])
         self.assertIn("2026-07-28", refused["error"]["message"])
-        self.assertEqual(pong["result"], {})
+        self.assertEqual(session.request("ping"), {})
+        session.close()
+        self.assertEqual(session.proc.returncode, 0)
 
     def test_call_to_a_server_that_now_refuses_initialize_says_why(self):
         tmp = tempfile.TemporaryDirectory()
@@ -886,6 +880,266 @@ class OverlappingServers(unittest.TestCase):
             session.notes.append(session.inbox.get(timeout=10))
         failed = [m["error"]["message"] for m in session.notes if m.get("id") == "unanswered"]
         self.assertEqual(failed, ["MCP server exited"])
+
+
+# Says nothing until a file named "go" is beside it, as npx does while it downloads a server; a
+# "go" with text in it makes it exit with that text instead. Each start adds its pid to pids and
+# every line it is sent goes to heard.log. A call to "nobody" never gets a reply, one to "crash"
+# ends it, and with "roots" as argument it lists its tools only once the client has sent its roots.
+SLOW = r"""
+import json, os, sys, time
+here = os.path.dirname(__file__)
+if sys.argv[1:] == ["login"]:
+    while not os.path.exists(os.path.join(here, "allowed")):
+        time.sleep(0.02)
+    sys.exit()
+with open(os.path.join(here, "pids"), "a") as f:
+    f.write("%d\n" % os.getpid())
+for _ in range(1000):
+    if os.path.exists(os.path.join(here, "go")):
+        break
+    time.sleep(0.02)
+with open(os.path.join(here, "go")) as f:
+    refusal = f.read()
+if refusal:
+    sys.exit(refusal)
+heard = open(os.path.join(here, "heard.log"), "a")
+
+def hear():
+    line = sys.stdin.readline()
+    heard.write(line)
+    heard.flush()
+    return json.loads(line) if line else sys.exit()
+
+while True:
+    msg = hear()
+    if "id" not in msg or "method" not in msg:
+        continue
+    if msg["method"] == "tools/list" and "roots" in sys.argv:
+        print(json.dumps({"jsonrpc": "2.0", "id": "r", "method": "roots/list"}), flush=True)
+        while "result" not in hear():
+            pass
+    result = {"initialize": {"protocolVersion": "2025-06-18",
+                             "capabilities": {"tools": {}, "logging": {}},
+                             "serverInfo": {"name": "slow", "version": "0"}},
+              "tools/list": {"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]},
+              "logging/setLevel": {}}.get(msg["method"])
+    if result is None:
+        to = msg["params"]["arguments"]["to"]
+        if to == "nobody":
+            continue
+        if to == "crash":
+            sys.exit("crashed on a call")
+        result = {"content": [{"type": "text", "text": to}], "isError": to == "invalid_grant"}
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+    if msg["method"] == "tools/call" and to == "invalid_grant":
+        sys.exit()
+"""
+
+
+class SlowStart(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = tmp.name
+        server = os.path.join(self.home, "slow.py")
+        with open(server, "w") as f:
+            f.write(SLOW)
+        self.cmd = [sys.executable, server]
+
+    def open(self, opts=(), greet=True):
+        session = Session(self.home, self.cmd, opts, greet=greet)
+        self.addCleanup(session.close)
+        return session
+
+    def go(self, text=""):
+        path = os.path.join(self.home, "go")
+        with open(path + ".new", "w") as f:
+            f.write(text)
+        os.replace(path + ".new", path)
+
+    def open_cached(self, opts=()):
+        """A session with a warm cache, whose server will not answer before go()."""
+        self.go()
+        self.open().close()
+        for name in ("go", "heard.log", "pids"):
+            os.remove(os.path.join(self.home, name))
+        return self.open(opts)
+
+    def call(self, session, id, to):
+        session.send({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                      "params": {"name": "echo", "arguments": {"to": to}}})
+
+    def pids(self):
+        """One for each server started. Waits for the first."""
+        path = os.path.join(self.home, "pids")
+        deadline = time.monotonic() + 10
+        while not (os.path.exists(path) and os.path.getsize(path)):
+            self.assertLess(time.monotonic(), deadline, "no server was started")
+            time.sleep(0.02)
+        with open(path) as f:
+            return [int(pid) for pid in f]
+
+    def heard(self):
+        with open(os.path.join(self.home, "heard.log")) as f:
+            return [json.loads(line) for line in f if line.strip()]
+
+    def replies(self, session, *ids):
+        """Every reply to these ids by the time each has one and the session is over."""
+        while not set(ids) <= {m.get("id") for m in session.notes}:
+            session.notes.append(session.inbox.get(timeout=10))
+        session.close()
+        session.notes += session.inbox.queue
+        return {id: [m for m in session.notes if m.get("id") == id] for id in ids}
+
+    def assert_ends_with_its_server(self, session, status):
+        pids = self.pids()
+        self.assertEqual(session.proc.wait(4), status)
+        if sys.platform != "win32":
+            for pid in pids:
+                self.assertRaises(ProcessLookupError, os.kill, pid, 0)
+
+    def test_pings_and_cached_lists_are_answered_during_a_start(self):
+        session = self.open_cached()
+        self.call(session, "slow", "a")
+        self.assertEqual(session.request("ping"), {})
+        self.assertEqual(session.tool_schema("echo"), {"type": "object"})
+        self.assertEqual(session.notes, [])
+        self.go()
+        self.assertEqual(len(self.replies(session, "slow")["slow"]), 1)
+
+    def test_what_comes_in_during_a_start_reaches_one_server_in_order(self):
+        session = self.open_cached()
+        sent = ["a", "b", "c", "d"]
+        for to in sent:
+            self.call(session, to, to)
+            session.send({"jsonrpc": "2.0", "method": "notifications/progress",
+                          "params": {"progressToken": to, "progress": 1}})
+        session.request("ping")
+        self.go()
+        replies = self.replies(session, *sent)
+        self.assertEqual([r["result"]["content"][0]["text"] for to in sent for r in replies[to]], sent)
+        methods = [m["method"] for m in self.heard()]
+        self.assertEqual(methods, ["initialize", "notifications/initialized", "tools/list"]
+                         + ["tools/call", "notifications/progress"] * 4)
+        self.assertEqual([m["id"] for m in self.heard() if m["method"] == "tools/call"], sent)
+        self.assertEqual(len(self.pids()), 1)
+
+    def test_call_cancelled_during_a_start_is_dropped_and_lets_the_server_sleep(self):
+        session = self.open_cached(["--idle", "1"])
+        self.call(session, "dropped", "a")
+        session.send({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                      "params": {"requestId": "dropped"}})
+        session.request("ping")
+        self.go()
+        time.sleep(3.5)
+        self.call(session, "kept", "b")
+        self.assertEqual(len(self.replies(session, "kept")["kept"]), 1)
+        self.assertEqual([m for m in session.notes if m.get("id") == "dropped"], [])
+        self.assertNotIn("dropped", json.dumps(self.heard()))
+        self.assertEqual(len(self.pids()), 2)
+
+    def test_log_level_set_during_a_start_is_answered_and_still_reaches_the_server(self):
+        session = self.open_cached()
+        self.call(session, "slow", "a")
+        self.assertEqual(session.request("logging/setLevel", {"level": "debug"}), {})
+        self.go()
+        self.assertEqual(len(self.replies(session, "slow")["slow"]), 1)
+        levels = [m["params"]["level"] for m in self.heard() if m["method"] == "logging/setLevel"]
+        self.assertEqual(levels[-1:], ["debug"])
+        self.assertEqual([m for m in session.notes if "mcp-nap" in str(m.get("id"))], [])
+
+    def test_server_that_needs_an_answer_to_start_gets_it(self):
+        self.cmd.append("roots")
+        self.go()
+        session = self.open(greet=False)
+        session.send({"jsonrpc": "2.0", "id": "init", "method": "initialize", "params": {}})
+        self.assertEqual(session.inbox.get(timeout=10)["method"], "roots/list")
+        session.send({"jsonrpc": "2.0", "id": "r", "result": {"roots": []}})
+        self.assertIn("result", self.replies(session, "init")["init"][0])
+
+    def test_closing_the_session_during_a_start_ends_both(self):
+        session = self.open_cached()
+        self.call(session, "slow", "a")
+        self.pids()
+        session.proc.stdin.close()
+        self.assert_ends_with_its_server(session, 0)
+        self.assertEqual(len(self.replies(session, "slow")["slow"]), 1)
+
+    @unittest.skipIf(sys.platform == "win32", "no SIGTERM")
+    def test_terminating_the_wrapper_during_a_start_ends_both(self):
+        session = self.open_cached()
+        self.call(session, "slow", "a")
+        self.pids()
+        session.proc.terminate()
+        self.assert_ends_with_its_server(session, 143)
+
+    def test_failed_start_answers_every_waiting_call_once_and_the_next_call_tries_again(self):
+        session = self.open_cached()
+        for id in ("a", "b", "c"):
+            self.call(session, id, id)
+        session.request("ping")
+        self.go("no license")
+        while len(session.notes) < 3:
+            session.notes.append(session.inbox.get(timeout=10))
+        self.go()
+        self.call(session, "d", "d")
+        replies = self.replies(session, "a", "b", "c", "d")
+        for id in ("a", "b", "c"):
+            self.assertEqual(len(replies[id]), 1)
+            self.assertIn("no license", replies[id][0]["error"]["message"])
+        self.assertEqual([m["result"]["content"][0]["text"] for m in replies["d"]], ["d"])
+
+    def test_server_that_dies_on_the_first_waiting_call_fails_each_of_them_once(self):
+        session = self.open_cached()
+        # Whoever hands these over races whoever notices that the server died.
+        for attempt in range(10):
+            ids = ["%d-%d" % (attempt, n) for n in range(5)]
+            for id in ids:
+                self.call(session, id, "crash")
+            session.request("ping")
+            self.go()
+            while not set(ids) <= {m.get("id") for m in session.notes}:
+                session.notes.append(session.inbox.get(timeout=10))
+            os.remove(os.path.join(self.home, "go"))
+        session.close()
+        answered = [m["id"] for m in session.notes + list(session.inbox.queue)]
+        self.assertEqual(sorted(answered), ["%d-%d" % (a, n) for a in range(10) for n in range(5)])
+
+    def test_login_that_ends_during_a_start_leaves_no_call_unanswered(self):
+        session = self.open_cached(["--reauth", "login"])
+        self.go()
+        session.call("echo", "invalid_grant")
+        os.remove(os.path.join(self.home, "go"))
+        time.sleep(0.5)
+        self.call(session, "waiting", "a")
+        while len(self.pids()) < 2:
+            time.sleep(0.02)
+        with open(os.path.join(self.home, "allowed"), "w"):
+            pass
+        self.assertEqual(len(self.replies(session, "waiting")["waiting"]), 1)
+
+    def test_first_run_answers_pings_and_holds_the_rest_until_the_server_is_up(self):
+        session = self.open(greet=False)
+        session.send({"jsonrpc": "2.0", "id": "init", "method": "initialize", "params": {}})
+        session.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        self.call(session, "early", "a")
+        self.assertEqual(session.request("ping"), {})
+        self.assertEqual(session.notes, [])
+        self.go()
+        replies = self.replies(session, "init", "early")
+        self.assertEqual([m["id"] for m in session.notes], ["init", "early"])
+        self.assertIs(replies["init"][0]["result"]["capabilities"]["tools"]["listChanged"], True)
+        self.assertEqual(replies["early"][0]["result"]["content"][0]["text"], "a")
+        self.assertEqual(len(self.pids()), 1)
+
+    def test_closing_the_session_during_the_first_run_ends_both(self):
+        session = self.open(greet=False)
+        session.send({"jsonrpc": "2.0", "id": "init", "method": "initialize", "params": {}})
+        self.pids()
+        session.proc.stdin.close()
+        self.assert_ends_with_its_server(session, 0)
+        self.assertIn("could not start", self.replies(session, "init")["init"][0]["error"]["message"])
 
 
 # Logs to stderr before every reply, as google-docs-mcp does, so a broken stderr kills it.
