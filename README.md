@@ -69,7 +69,7 @@ Four `npx` servers (mui, shadcn, playwright, chrome-devtools), sitting idle on a
 | 3 | 3365 MB | 25 MB |
 | 5 | 3984 MB | 42 MB |
 
-The price is the first call to a sleeping server: 0.6 to 1.1 s for three of these, and about a second on top of its usual time for playwright. macOS was compressing memory during the 3 and 5 session runs, so the "without" numbers there read low. The full tables, the method and how to rerun it are in [bench/README.md](https://github.com/ashuwhy/mcp-nap/blob/main/bench/README.md).
+The price is the first call to a sleeping server: 0.6 to 1.1 s for three of these, and 2.6 s for playwright, whose first call takes 0.7 s anyway. macOS was compressing memory during the 3 and 5 session runs, so the "without" numbers there read low. The full tables, the method and how to rerun it are in [bench/README.md](https://github.com/ashuwhy/mcp-nap/blob/main/bench/README.md).
 
 ## Clients
 
@@ -126,7 +126,7 @@ If the server's command or its entry script changes, the cache is refilled on th
 
 ## What sleeping costs
 
-- The first call after a stop waits for the server to start, about a second for the npx servers above.
+- The first call after a stop waits for the server to start: 0.6 to 1.1 s for three of the npx servers above, 2.6 s for playwright.
 - No completions while asleep: `completion/complete` gets an empty list until something wakes the server.
 - No resource updates while asleep. Subscriptions are kept and passed on at the next start, but nothing is running to notice a change in between.
 - State the server holds dies at the stop, below.
