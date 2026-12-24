@@ -899,13 +899,23 @@ class ProgramLookup(unittest.TestCase):
 
 class Help(unittest.TestCase):
     def test_help_prints_usage_and_the_idle_default(self):
-        for flag in ("--help", "-h"):
-            with self.subTest(flag=flag):
-                run = subprocess.run([sys.executable, NAP, flag], capture_output=True,
+        for args in (["--help"], ["-h"], ["wrap", "--help"], ["unwrap", "-h"]):
+            with self.subTest(args=args):
+                run = subprocess.run([sys.executable, NAP, *args], capture_output=True,
                                      text=True, timeout=30)
                 self.assertEqual(run.returncode, 0, run.stderr)
                 self.assertIn("mcp-nap wrap", run.stdout)
                 self.assertIn("600", run.stdout)
+
+    def test_bad_options_are_one_line_and_not_a_traceback(self):
+        for args in (["wrap", "--idle"], ["wrap", "--idle", "soon"], ["wrap", "--idle", "-5"],
+                     ["wrap", "--client"], ["wrap", "--frobnicate"],
+                     ["files", "--idle", "soon", "--", "npx"], ["files", "--reauth", "--", "npx"]):
+            with self.subTest(args=args):
+                run = subprocess.run([sys.executable, NAP, *args], capture_output=True,
+                                     text=True, timeout=30)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertRegex(run.stderr, r"^mcp-nap: .*--\w+.*\n$")
 
 
 # Writes ~/.claude.json the way Claude Code 2.1.322 does: remove then add-json moves the
@@ -1082,6 +1092,11 @@ class WrapUnwrap(unittest.TestCase):
         with open(self.config, "rb") as f:
             self.assertEqual(f.read(), before)
         self.assertEqual(self.claude_calls(), [])
+
+    def test_no_claude_config_says_so(self):
+        run = self.nap("wrap")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertEqual(run.stderr, "mcp-nap: no Claude Code config at %s\n" % self.config)
 
     def test_unknown_name_fails_without_touching_anything(self):
         before = self.write_config(self.mixed_servers())
