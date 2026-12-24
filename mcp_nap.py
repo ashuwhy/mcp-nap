@@ -31,6 +31,7 @@ import os
 import queue
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -72,6 +73,7 @@ class Lazy:
         self.login_url = None
         self.login_opened = 0.0
         self.child = None
+        self.children = set()
         self.client_init = None
         self.log_level = None
         self.subscribed = {}
@@ -90,7 +92,8 @@ class Lazy:
         # code file the command runs predates the last build or upgrade, and one from 0.1.0
         # has no resource or prompt lists. Other files in argv (--db-path, a log) may be
         # written on every run, and counting them would start the server on every connect.
-        if self.cache and (self.cache.get("command") != cmd or "lists" not in self.cache or any(
+        if self.cache and (self.cache.get("command") != cmd or "lists" not in self.cache
+                           or any(
                 is_code(arg) and os.path.getmtime(arg) > written for arg in cmd)):
             self.cache = None
 
@@ -100,9 +103,9 @@ class Lazy:
             sys.stdout.write(line + "\n")
             sys.stdout.flush()
 
-    def send_child(self, msg):
-        self.child.stdin.write(json.dumps(msg, separators=(",", ":")) + "\n")
-        self.child.stdin.flush()
+    def send_child(self, child, msg):
+        child.stdin.write(json.dumps(msg, separators=(",", ":")) + "\n")
+        child.stdin.flush()
 
     def await_internal(self, want_id, timeout=60):
         deadline = time.monotonic() + timeout
@@ -131,55 +134,57 @@ class Lazy:
         try:
             child = self.child = subprocess.Popen(
                 self.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
-                encoding="utf-8", bufsize=1, cwd=live_cwd()
+                encoding="utf-8", bufsize=1, cwd=live_cwd(), start_new_session=True
             )
         finally:
             os.close(log)
+        self.children.add(child)
         threading.Thread(target=self.pump_child, daemon=True,
                          args=(child, self.internal, self.in_flight, log_start)).start()
-        self.send_child({"jsonrpc": "2.0", "id": INIT_ID, "method": "initialize",
-                         "params": self.client_init})
         try:
+            self.send_child(child, {"jsonrpc": "2.0", "id": INIT_ID, "method": "initialize",
+                                    "params": self.client_init})
             init = self.await_internal(INIT_ID)
         except (queue.Empty, OSError):
             # A server that exited has already been cleared from self.child by pump_child.
-            kill(child)
             self.child = None
+            self.stop(child, grace=0)
             raise
-        self.send_child({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        self.send_child(child, {"jsonrpc": "2.0", "method": "notifications/initialized"})
         declared = init.get("result", {}).get("capabilities", {})
         # What the client asked of the server while it slept, or of an earlier copy.
         if self.log_level and "logging" in declared:
-            self.ask_child("logging/setLevel", {"level": self.log_level})
+            self.ask_child(child, "logging/setLevel", {"level": self.log_level})
         if (declared.get("resources") or {}).get("subscribe"):
             for uri in self.subscribed:
-                self.ask_child("resources/subscribe", {"uri": uri})
-        self.send_child({"jsonrpc": "2.0", "id": TOOLS_ID, "method": "tools/list", "params": {}})
+                self.ask_child(child, "resources/subscribe", {"uri": uri})
+        self.send_child(child, {"jsonrpc": "2.0", "id": TOOLS_ID, "method": "tools/list", "params": {}})
         tools = self.await_internal(TOOLS_ID)
         lists = {}
         for method, capability in LISTS.items():
             if capability in declared:
-                reply = self.ask_child(method, {})
+                reply = self.ask_child(child, method, {})
                 lists[method] = {k: reply[k] for k in ("result", "error") if k in reply}
-        if "result" in init and "result" in tools:
-            served = self.cache
-            self.cache = {"command": self.cmd, "initialize": init["result"], "tools": tools["result"],
-                          "lists": lists}
-            os.makedirs(CACHE_DIR, exist_ok=True)
-            # The command can carry a token. 0.1.x left this folder 0755.
-            os.chmod(CACHE_DIR, 0o700)
-            replace_file(self.cache_path, json.dumps(self.cache), 0o600)
-            if not served:
-                return
+        if "result" not in init or "result" not in tools:
+            return child
+        served = self.cache
+        self.cache = {"command": self.cmd, "initialize": init["result"], "tools": tools["result"],
+                      "lists": lists}
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        # The command can carry a token. 0.1.x left this folder 0755.
+        os.chmod(CACHE_DIR, 0o700)
+        replace_file(self.cache_path, json.dumps(self.cache), 0o600)
+        if served:
             if served["tools"] != self.cache["tools"]:
                 self.send_client({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
             for capability in sorted({LISTS[m] for m in LISTS
                                       if served["lists"].get(m) != lists.get(m)}):
                 self.send_client({"jsonrpc": "2.0",
                                   "method": "notifications/%s/list_changed" % capability})
+        return child
 
-    def ask_child(self, method, params):
-        self.send_child({"jsonrpc": "2.0", "id": "mcp-nap-" + method, "method": method,
+    def ask_child(self, child, method, params):
+        self.send_child(child, {"jsonrpc": "2.0", "id": "mcp-nap-" + method, "method": method,
                          "params": params})
         return self.await_internal("mcp-nap-" + method)
 
@@ -236,11 +241,15 @@ class Lazy:
         with self.lock:
             orphans = list(in_flight)
             in_flight.clear()
-            if self.child is child:
+            died = self.child is child
+            if died:
                 self.child = None
         for rid in orphans:
             self.send_client({"jsonrpc": "2.0", "id": rid,
                               "error": {"code": -32603, "message": "MCP server exited" + log_tail}})
+        if died:
+            # Whatever it started may have outlived it.
+            self.stop(child)
 
     def reap_idle(self):
         while True:
@@ -253,12 +262,27 @@ class Lazy:
                 self.child = None
             self.stop(child)
 
-    def stop(self, child):
-        child.stdin.close()
+    def stop(self, child, grace=5):
+        """Closes the server's stdin, which is how MCP asks it to exit, and ends what is left of
+        it after grace seconds. It stays in self.children until then, for close()."""
         try:
-            child.wait(5)
-        except subprocess.TimeoutExpired:
-            kill(child)
+            child.stdin.close()
+        except (OSError, ValueError):
+            pass
+        if not gone(child, grace):
+            if sys.platform != "win32":
+                signal_group(child, signal.SIGTERM)
+            if sys.platform == "win32" or not gone(child, 0.5):
+                kill(child)
+                child.wait()
+        self.children.discard(child)
+
+    def close(self):
+        # Clients give a server about two seconds to go before they kill it.
+        for child in list(self.children):
+            self.stop(child, grace=1)
+        if self.login:
+            kill(self.login)
 
     def start_login(self):
         with self.lock:
@@ -273,7 +297,7 @@ class Lazy:
                 self.login = subprocess.Popen(
                     self.argv + [self.reauth], stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8",
-                    errors="replace", cwd=live_cwd())
+                    errors="replace", cwd=live_cwd(), start_new_session=True)
                 threading.Thread(target=self.watch_login, args=(self.login,), daemon=True).start()
         if url:
             self.open_login(url)
@@ -312,12 +336,10 @@ class Lazy:
         calls = [msg["id"]] if "id" in msg and "method" in msg else []
         with self.lock:
             self.last_used = time.monotonic()
-            running = self.child is not None
-            if running:
+            child = self.child
+            if child:
                 self.in_flight.update(calls)
-        if not running:
-            self.start_child(calls)
-        self.send_child(msg)
+        self.send_child(child or self.start_child(calls), msg)
 
     def handle(self, msg):
         method = msg.get("method")
@@ -366,9 +388,19 @@ class Lazy:
             self.forward(msg)
 
     def run(self):
+        # The servers are in sessions of their own, so a signal for mcp-nap never reaches them.
+        for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+            if hasattr(signal, name):
+                signal.signal(getattr(signal, name), leave)
         # --idle 0 keeps a server that holds state, such as a browser, running once started.
         if self.idle > 0:
             threading.Thread(target=self.reap_idle, daemon=True).start()
+        try:
+            self.serve()
+        finally:
+            self.close()
+
+    def serve(self):
         sys.stdin.reconfigure(encoding="utf-8")
         for line in sys.stdin:
             try:
@@ -377,7 +409,8 @@ class Lazy:
                 continue
             try:
                 self.handle(msg)
-            except (OSError, queue.Empty) as err:
+            # ValueError: the server was stopped, and its stdin closed, under this write.
+            except (OSError, ValueError, queue.Empty) as err:
                 if "id" in msg and "method" in msg:
                     with self.lock:
                         # A call that left in_flight was answered by pump_child when the
@@ -385,12 +418,17 @@ class Lazy:
                         owed = msg["method"] == "initialize" or msg["id"] in self.in_flight
                         self.in_flight.discard(msg["id"])
                     if owed:
+                        why = str(err) or "no answer to initialize within 60 seconds"
                         self.send_client({"jsonrpc": "2.0", "id": msg["id"], "error": {
-                            "code": -32603, "message": "could not start MCP server: %s" % err}})
-        if self.child:
-            kill(self.child)
-        if self.login:
-            kill(self.login)
+                            "code": -32603, "message": "could not start MCP server: " + why}})
+
+
+def leave(signum, frame):
+    # Once is enough: a client that signals again would cut close() short.
+    for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), signal.SIG_IGN)
+    sys.exit(128 + signum)
 
 
 def is_code(path):
@@ -424,9 +462,30 @@ def live_cwd():
         return os.path.expanduser("~")
 
 
+def signal_group(proc, signum):
+    """Signals proc and everything it started: npx is node running the server as a child, and
+    ending npx alone leaves that running. False once none of them is left."""
+    proc.poll()
+    try:
+        os.killpg(proc.pid, signum)
+    # macOS answers EPERM for a group of zombies.
+    except (ProcessLookupError, PermissionError):
+        return False
+    return True
+
+
+def gone(proc, within):
+    deadline = time.monotonic() + within
+    while proc.poll() is None if sys.platform == "win32" else signal_group(proc, 0):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.02)
+    return True
+
+
 def kill(proc):
     if sys.platform != "win32":
-        proc.kill()
+        signal_group(proc, signal.SIGKILL)
         return
     # npx.cmd is cmd.exe running node running the server; kill() would end only cmd.exe.
     subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
