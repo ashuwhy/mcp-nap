@@ -25,8 +25,8 @@ LIST_CHANGED = "notifications/tools/list_changed"
 # resources and prompts, and the server then declares both, with subscribe, plus logging
 # and completions. Each start appends a line to starts.log beside it and its pid, then every
 # request it gets, to received.log; neither file is in the command, so neither expires the
-# cache. Like a node server it speaks raw UTF-8 whatever the locale. A call to
-# "nobody" never gets a reply.
+# cache. Like a node server it speaks raw UTF-8 whatever the locale. {"pages": [...]} in the
+# tools file sends the list a page at a time, and a call to "nobody" never gets a reply.
 STAND_IN = r"""
 import json, os, sys
 sys.stdin.reconfigure(encoding="utf-8")
@@ -51,7 +51,11 @@ for line in sys.stdin:
         result = {"protocolVersion": "2025-06-18", "capabilities": caps,
                   "serverInfo": {"name": "stand-in", "version": "0"}}
     elif msg["method"] == "tools/list":
-        result = {"tools": tools}
+        pages = tools["pages"] if isinstance(tools, dict) else [tools]
+        page = int((msg.get("params") or {}).get("cursor", 0))
+        result = {"tools": pages[page]}
+        if page + 1 < len(pages):
+            result["nextCursor"] = str(page + 1)
     elif msg["method"] == "resources/list":
         result = {"resources": lists["resources"]}
     elif msg["method"] == "resources/templates/list":
@@ -281,6 +285,28 @@ class CachedToolList(unittest.TestCase):
         self.ship(DRAFT_V2, other_tools, mtime=time.time() - 3600)
         session = self.open([self.cmd[0], self.cmd[1], other_tools])
         self.assertIn("attachments", session.tool_schema("createDraft")["properties"])
+
+    def test_tool_list_sent_in_pages_reaches_the_client_whole(self):
+        search = {"name": "search", "inputSchema": {"type": "object"}}
+        self.ship({"pages": [DRAFT_V1, [search]]})
+        self.first_run()
+        listed = self.open().request("tools/list")
+        self.assertEqual([t["name"] for t in listed["tools"]], ["createDraft", "search"])
+        self.assertNotIn("nextCursor", listed)
+        self.assertEqual(self.starts(), 1)
+
+    def test_cache_holding_only_the_first_page_is_refilled(self):
+        # 0.2.4 and older cached the first page alone.
+        search = {"name": "search", "inputSchema": {"type": "object"}}
+        self.ship({"pages": [DRAFT_V1, [search]]})
+        self.first_run()
+        path = os.path.join(self.home, ".cache", "mcp-nap", "stand-in.json")
+        with open(path) as f:
+            cache = json.load(f)
+        cache["tools"] = {"tools": DRAFT_V1, "nextCursor": "1"}
+        with open(path, "w") as f:
+            json.dump(cache, f)
+        self.assertEqual(len(self.open().request("tools/list")["tools"]), 2)
 
     def test_cache_goes_under_xdg_cache_home_when_it_is_set(self):
         self.ship(DRAFT_V1)
@@ -607,6 +633,27 @@ class DeadServer(unittest.TestCase):
         message = json.loads(run.stdout)["error"]["message"]
         self.assertIn("Cannot find module 'left-pad'", message)
         self.assertNotIn("last week", message)
+
+
+    def test_server_without_tools_still_opens(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        prompts_only = os.path.join(tmp.name, "prompts_only.py")
+        with open(prompts_only, "w") as f:
+            f.write("import json, sys\n"
+                    "for line in sys.stdin:\n"
+                    "    msg = json.loads(line)\n"
+                    "    if 'id' not in msg: continue\n"
+                    "    known = {'initialize': {'protocolVersion': '2025-06-18',"
+                    " 'capabilities': {'prompts': {}}, 'serverInfo': {'name': 'p', 'version': '0'}},"
+                    " 'prompts/list': {'prompts': [{'name': 'review'}]}}\n"
+                    "    reply = ({'result': known[msg['method']]} if msg['method'] in known else"
+                    " {'error': {'code': -32601, 'message': 'Method not found'}})\n"
+                    "    print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], **reply}), flush=True)\n")
+        session = Session(tmp.name, [sys.executable, prompts_only])
+        self.addCleanup(session.close)
+        self.assertEqual(session.request("prompts/list")["prompts"][0]["name"], "review")
+        self.assertEqual(session.request("tools/list")["tools"], [])
 
 
 # Dies at load without a working directory, as node does. "login" stands for the server's

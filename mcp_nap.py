@@ -90,10 +90,11 @@ class Lazy:
             self.cache = None
         # A cache from another command lists another server's tools, one older than a
         # code file the command runs predates the last build or upgrade, and one from 0.1.0
-        # has no resource or prompt lists. Other files in argv (--db-path, a log) may be
+        # has no resource or prompt lists. Up to 0.2.4 only the first page of tools was kept,
+        # with its cursor. Other files in argv (--db-path, a log) may be
         # written on every run, and counting them would start the server on every connect.
         if self.cache and (self.cache.get("command") != cmd or "lists" not in self.cache
-                           or any(
+                           or "nextCursor" in self.cache["tools"] or any(
                 is_code(arg) and os.path.getmtime(arg) > written for arg in cmd)):
             self.cache = None
 
@@ -158,30 +159,41 @@ class Lazy:
         if (declared.get("resources") or {}).get("subscribe"):
             for uri in self.subscribed:
                 self.ask_child(child, "resources/subscribe", {"uri": uri})
-        self.send_child(child, {"jsonrpc": "2.0", "id": TOOLS_ID, "method": "tools/list", "params": {}})
-        tools = self.await_internal(TOOLS_ID)
+        tools = self.fetch_tools(child)
         lists = {}
         for method, capability in LISTS.items():
             if capability in declared:
                 reply = self.ask_child(child, method, {})
                 lists[method] = {k: reply[k] for k in ("result", "error") if k in reply}
-        if "result" not in init or "result" not in tools:
-            return child
         served = self.cache
-        self.cache = {"command": self.cmd, "initialize": init["result"], "tools": tools["result"],
+        self.cache = {"command": self.cmd, "initialize": init["result"], "tools": tools,
                       "lists": lists}
         os.makedirs(CACHE_DIR, exist_ok=True)
         # The command can carry a token. 0.1.x left this folder 0755.
         os.chmod(CACHE_DIR, 0o700)
         replace_file(self.cache_path, json.dumps(self.cache), 0o600)
         if served:
-            if served["tools"] != self.cache["tools"]:
+            if served["tools"] != tools:
                 self.send_client({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
             for capability in sorted({LISTS[m] for m in LISTS
                                       if served["lists"].get(m) != lists.get(m)}):
                 self.send_client({"jsonrpc": "2.0",
                                   "method": "notifications/%s/list_changed" % capability})
         return child
+
+    def fetch_tools(self, child):
+        """The whole tool list in one page. A server without tools may answer with an error."""
+        listed, cursor, seen = {"tools": []}, None, set()
+        while cursor not in seen:
+            seen.add(cursor)
+            self.send_child(child, {"jsonrpc": "2.0", "id": TOOLS_ID, "method": "tools/list",
+                                    "params": {"cursor": cursor} if cursor else {}})
+            page = self.await_internal(TOOLS_ID).get("result")
+            if page is None:
+                break
+            listed = {**page, "tools": listed["tools"] + page.get("tools", [])}
+            cursor = listed.pop("nextCursor", None)
+        return listed
 
     def ask_child(self, child, method, params):
         self.send_child(child, {"jsonrpc": "2.0", "id": "mcp-nap-" + method, "method": method,
@@ -368,7 +380,7 @@ class Lazy:
             self.send_client({"jsonrpc": "2.0", "id": msg["id"], "result": init})
         elif method == "notifications/initialized":
             pass
-        elif method == "tools/list" and self.cache is not None:
+        elif method == "tools/list" and self.cache is not None and "cursor" not in params:
             self.send_client({"jsonrpc": "2.0", "id": msg["id"], "result": self.cache["tools"]})
         elif (method in LISTS and self.cache is not None and method in self.cache["lists"]
               and "cursor" not in params):
