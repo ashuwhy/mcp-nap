@@ -899,7 +899,7 @@ class ProgramLookup(unittest.TestCase):
 
 class Help(unittest.TestCase):
     def test_help_prints_usage_and_the_idle_default(self):
-        for args in (["--help"], ["-h"], ["wrap", "--help"], ["unwrap", "-h"]):
+        for args in (["--help"], ["-h"], ["wrap", "--help"], ["unwrap", "-h"], ["setup", "--help"]):
             with self.subTest(args=args):
                 run = subprocess.run([sys.executable, NAP, *args], capture_output=True,
                                      text=True, timeout=30)
@@ -909,7 +909,7 @@ class Help(unittest.TestCase):
 
     def test_bad_options_are_one_line_and_not_a_traceback(self):
         for args in (["wrap", "--idle"], ["wrap", "--idle", "soon"], ["wrap", "--idle", "-5"],
-                     ["wrap", "--client"], ["wrap", "--frobnicate"],
+                     ["wrap", "--client"], ["wrap", "--frobnicate"], ["setup", "--frobnicate"],
                      ["files", "--idle", "soon", "--", "npx"], ["files", "--reauth", "--", "npx"]):
             with self.subTest(args=args):
                 run = subprocess.run([sys.executable, NAP, *args], capture_output=True,
@@ -948,24 +948,32 @@ with open(path, "w", encoding="utf-8") as f:
 LAZY = "/home/me/.local/bin/mcp-lazy"
 
 
+def home_with_claude():
+    """A HOME with the fake claude on its PATH, and the environment to run mcp-nap in it."""
+    tmp = tempfile.TemporaryDirectory()
+    bin_dir = os.path.join(tmp.name, "bin")
+    os.mkdir(bin_dir)
+    claude = os.path.join(bin_dir, "claude")
+    with open(claude, "w") as f:
+        f.write(FAKE_CLAUDE)
+    os.chmod(claude, 0o755)
+    if os.name == "nt":
+        # npm installs claude as claude.cmd, which also runs every argument through cmd.exe.
+        with open(claude + ".cmd", "w") as f:
+            f.write('@"%s" "%%~dp0claude" %%*\n' % sys.executable)
+    env = {**os.environ, "HOME": tmp.name, "USERPROFILE": tmp.name,
+           "APPDATA": os.path.join(tmp.name, "AppData", "Roaming"),
+           "PATH": bin_dir + os.pathsep + os.environ["PATH"]}
+    env.pop("CLAUDE_CONFIG_DIR", None)
+    env.pop("XDG_CONFIG_HOME", None)
+    return tmp, env
+
+
 class WrapUnwrap(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
+        tmp, self.env = home_with_claude()
         self.addCleanup(tmp.cleanup)
         self.home = tmp.name
-        bin_dir = os.path.join(self.home, "bin")
-        os.mkdir(bin_dir)
-        claude = os.path.join(bin_dir, "claude")
-        with open(claude, "w") as f:
-            f.write(FAKE_CLAUDE)
-        os.chmod(claude, 0o755)
-        if os.name == "nt":
-            # npm installs claude as claude.cmd, which also runs every argument through cmd.exe.
-            with open(claude + ".cmd", "w") as f:
-                f.write('@"%s" "%%~dp0claude" %%*\n' % sys.executable)
-        self.env = {**os.environ, "HOME": self.home, "USERPROFILE": self.home,
-                    "PATH": bin_dir + os.pathsep + os.environ["PATH"]}
-        self.env.pop("CLAUDE_CONFIG_DIR", None)
         self.config = os.path.join(self.home, ".claude.json")
 
     def write_config(self, servers):
@@ -1072,6 +1080,21 @@ class WrapUnwrap(unittest.TestCase):
         self.assertEqual(args[args.index("--idle") + 1], "0")
         self.assertLess(args.index("--idle"), args.index("--"))
 
+    def test_browser_servers_stay_on_after_their_first_call(self):
+        self.write_config({"web": {"command": "npx", "args": ["-y", "@playwright/mcp@latest"]},
+                           "files": {"command": "npx", "args": ["-y", "@scope/files"]}})
+        run = self.nap("wrap")
+        args = {name: entry["args"] for name, entry in self.servers().items()}
+        self.assertEqual(args["web"][args["web"].index("--idle") + 1], "0")
+        self.assertNotIn("--idle", args["files"])
+        self.assertIn("web", run.stdout.split("holds a browser")[0].splitlines()[-1])
+
+    def test_an_idle_time_given_for_a_browser_server_wins(self):
+        self.write_config({"web": {"command": "npx", "args": ["-y", "@playwright/mcp@latest"]}})
+        self.nap("wrap", "--idle", "60")
+        args = self.servers()["web"]["args"]
+        self.assertEqual(args[args.index("--idle") + 1], "60")
+
     def test_a_copy_in_any_uv_cache_is_never_written_to_the_config(self):
         # UV_CACHE_DIR can put the cache anywhere, and uv may delete what is in it.
         script = os.path.join(self.home, "elsewhere", "archive-v0", "M4Oec50", "bin", "mcp-nap")
@@ -1083,6 +1106,24 @@ class WrapUnwrap(unittest.TestCase):
         entry = self.servers()["files"]
         self.assertNotIn("archive-v0", " ".join([entry["command"]] + entry["args"]))
         self.assertEqual(entry["args"][0], "mcp-nap")
+
+    def test_dry_run_names_the_servers_and_changes_nothing(self):
+        before = self.write_config(self.mixed_servers())
+        run = self.nap("wrap", "--dry-run")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("would wrap: files, bare", run.stdout)
+        with open(self.config, "rb") as f:
+            self.assertEqual(f.read(), before)
+        self.assertEqual((self.backups(), self.claude_calls()), ([], []))
+
+    def test_without_the_claude_cli_nothing_is_touched(self):
+        before = self.write_config(self.mixed_servers())
+        self.env["PATH"] = os.path.join(self.home, "nowhere")
+        run = self.nap("wrap")
+        self.assertIn("no `claude` on PATH", run.stderr)
+        with open(self.config, "rb") as f:
+            self.assertEqual(f.read(), before)
+        self.assertEqual(self.backups(), [])
 
     def test_wrapping_twice_changes_nothing_the_second_time(self):
         self.write_config(self.mixed_servers())
@@ -1173,6 +1214,74 @@ CURSOR_SERVERS = {
              "autoApprove": ["search"]},
     "typed": {"type": "stdio", "command": "uvx", "args": ["notes-mcp"]},
 }
+
+
+class Setup(unittest.TestCase):
+    def setUp(self):
+        tmp, self.env = home_with_claude()
+        self.addCleanup(tmp.cleanup)
+        self.home = tmp.name
+        self.claude = os.path.join(self.home, ".claude.json")
+        self.cursor = os.path.join(self.home, ".cursor", "mcp.json")
+        os.mkdir(os.path.dirname(self.cursor))
+        self.write(self.claude, {
+            "files": {"command": "npx", "args": ["-y", "@scope/files", "--api-key=hunter2"]},
+            "remote": {"type": "http", "url": "https://mcp.example.com/mcp"}})
+        self.write(self.cursor, {"web": {"command": "npx", "args": ["-y", "@playwright/mcp@latest"]}})
+        self.before = self.contents()
+
+    def write(self, path, servers):
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"mcpServers": servers}, indent=2))
+
+    def contents(self):
+        found = []
+        for path in (self.claude, self.cursor):
+            with open(path, encoding="utf-8") as f:
+                found.append(json.load(f)["mcpServers"])
+        return found
+
+    def setup_command(self, *args):
+        run = subprocess.run([sys.executable, NAP, "setup", *args], env=self.env, input="",
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return run.stdout
+
+    def test_without_a_terminal_it_shows_the_plan_and_changes_nothing(self):
+        # What a coding agent gets when it runs the bare command.
+        shown = self.setup_command()
+        self.assertEqual(self.contents(), self.before)
+        for word in ("Claude Code", "files", "remote", "http", "Cursor", "web", "browser",
+                     "mcp-nap setup --yes"):
+            self.assertIn(word, shown)
+        self.assertNotIn("hunter2", shown)
+        self.assertNotIn("VS Code", shown)
+
+    def test_yes_wraps_every_client_and_undo_puts_them_all_back(self):
+        shown = self.setup_command("--yes")
+        files, web = self.contents()[0]["files"], self.contents()[1]["web"]
+        self.assertIn("files", files["args"][:files["args"].index("--")])
+        self.assertIn("--idle", web["args"][:web["args"].index("--")])
+        self.assertRegex(shown, r"mcp.nap\S* setup --undo")
+        self.assertIn("nothing to change", self.setup_command("--yes"))
+        self.setup_command("--undo", "--yes")
+        after = self.contents()
+        self.assertEqual(after, self.before)
+
+    def test_a_config_it_cannot_edit_does_not_stop_the_others(self):
+        with open(self.cursor, "w") as f:
+            f.write('{"mcpServers": {} // mine\n}')
+        shown = self.setup_command("--yes")
+        self.assertIn("not plain JSON", shown)
+        with open(self.claude) as f:
+            self.assertIn("--", json.load(f)["mcpServers"]["files"]["args"])
+
+    def test_no_client_at_all_says_where_it_looked(self):
+        os.remove(self.claude)
+        os.remove(self.cursor)
+        shown = self.setup_command()
+        self.assertIn(".claude.json", shown)
+        self.assertIn(os.path.join(".cursor", "mcp.json"), shown)
 
 
 class CursorWrap(unittest.TestCase):
