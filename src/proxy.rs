@@ -6,6 +6,9 @@
 //! `idle` seconds with nothing in flight; 0 never stops it. The first run has no cache, so it
 //! starts the server once to fill it.
 //!
+//! A start can take a minute, so a thread of its own sees to it. What the client sends the server
+//! meanwhile is held, and handed over in order once the server is ready.
+//!
 //! The cache belongs to one command, and a file that command names (the server's entry script)
 //! being newer means a rebuild or upgrade, so either change starts the server at initialize to
 //! refill it. A change no named file shows still turns up when the server next starts: the new
@@ -17,14 +20,14 @@
 //! google-docs needs this because its OAuth app is in Testing mode, where Google kills the
 //! refresh token 7 days after every login.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -69,10 +72,26 @@ fn same_json(a: &str, b: &str) -> bool {
     a == b || value(a).is_some_and(|a| Some(a) == value(b))
 }
 
+/// Lines for a server that is still starting, each with the id it is owed a reply under.
+type Held = VecDeque<(Option<String>, String)>;
+
 struct Server {
     proc: Proc,
     in_flight: Mutex<HashSet<String>>,
-    ready: AtomicBool,
+    /// None once it is ready.
+    held: Mutex<Option<Held>>,
+    /// It has sent the client a request.
+    asked: AtomicBool,
+}
+
+impl Server {
+    /// Whoever takes a call out of in_flight answers it, so each is answered once.
+    fn fail_calls(&self, why: &str) {
+        let calls: Vec<String> = lock(&self.in_flight).drain().collect();
+        for id in calls {
+            reply_error(&id, -32603, why);
+        }
+    }
 }
 
 enum Internal {
@@ -111,13 +130,6 @@ struct Nap {
     idle: Duration,
     reauth: Option<String>,
     state: Mutex<State>,
-}
-
-/// Why a request did not reach a server, and whether it is still owed a reply. Whoever takes a
-/// call out of in_flight answers it, and that can be pump(), when the server dies.
-struct Failed {
-    why: String,
-    owed: bool,
 }
 
 pub fn run(name: &str, command: Vec<String>, idle: u64, reauth: Option<String>) -> Result<(), String> {
@@ -250,28 +262,32 @@ impl Nap {
                     }
                 }
             }
-            // The server owes no reply to a cancelled call, so nothing else would clear it.
+            // The server owes no reply to a cancelled call, so nothing else would clear it. A call
+            // still held for it goes no further, and neither does this.
             Some("notifications/cancelled") => {
                 if let (Some(server), Some(call)) = (&state.server, params.get("requestId")) {
-                    lock(&server.in_flight).remove(&id_key(call));
+                    let call = id_key(call);
+                    lock(&server.in_flight).remove(&call);
+                    if let Some(held) = lock(&server.held).as_mut()
+                        && let Some(at) = held.iter().position(|(id, _)| id.as_ref() == Some(&call))
+                    {
+                        held.remove(at);
+                        return;
+                    }
                 }
             }
+            Some("initialize") => state.client_init = Some(params_text.into()),
             _ => {}
         }
         let asleep = state.server.is_none();
+        let starting = state.server.as_ref().is_some_and(|server| lock(&server.held).is_some());
         let cache = state.cache.as_ref();
         let first_page = !params.contains_key("cursor");
         const DONE: &str = r#""result":{}"#;
         const UNKNOWN: &str = r#""error":{"code":-32601,"message":"Method not found"}"#;
         let answer: String = match (method.as_deref(), cache) {
-            (Some("initialize"), _) => {
-                let cached = cache.is_some();
-                state.client_init = Some(params_text.into());
-                drop(state);
-                if let Some(id) = id {
-                    self.initialize(id, cached);
-                }
-                return;
+            (Some("initialize"), Some(cache)) => {
+                format!(r#""result":{}"#, declaring_list_changed(&cache.initialize))
             }
             (Some("notifications/initialized"), _) => return,
             (Some("ping"), _) => DONE.into(),
@@ -281,14 +297,15 @@ impl Nap {
                 members(&cache.lists[method]).into()
             }
             // Clients send these on connect (Cursor subscribes, VS Code sets the log level), so
-            // a sleeping server answers them as far as its cached capabilities say it can.
+            // they are answered for a server that is asleep or starting as far as its cached
+            // capabilities say it can.
             (
                 Some(
                     method @ ("logging/setLevel" | "resources/subscribe" | "resources/unsubscribe"
                     | "completion/complete"),
                 ),
                 Some(cache),
-            ) if asleep => {
+            ) if asleep || starting => {
                 let declared = capabilities(&cache.initialize);
                 match method {
                     "logging/setLevel" if !declared["logging"].is_null() => DONE.into(),
@@ -311,51 +328,55 @@ impl Nap {
             // reply, so answer as an initialize-only server and let the client fall back.
             _ if state.client_init.is_none() => UNKNOWN.into(),
             _ => {
-                drop(state);
-                let call = id.filter(|_| method.is_some());
-                self.forward(line, call, msg.get("id").map(|raw| id_key(raw)));
-                return;
+                let key = msg.get("id").filter(|_| method.is_some()).map(|raw| id_key(raw));
+                return self.forward(state, key, line, method.is_none());
             }
         };
-        // Not under the lock: a client that stopped reading would block close() as well.
-        drop(state);
+        match method {
+            // greet() may have passed these on already, without this one.
+            Some(method) if starting && answer == DONE && method != "ping" => {
+                let own = format!(
+                    r#"{{"jsonrpc":"2.0","id":"{ID_PREFIX}{method}","method":"{method}","params":{params_text}}}"#
+                );
+                self.forward(state, None, &own, false);
+            }
+            // Not under the lock: a client that stopped reading would block close() as well.
+            _ => drop(state),
+        }
         if let Some(id) = id {
             reply(id, &answer);
         }
     }
 
-    fn initialize(self: &Arc<Self>, id: &str, cached: bool) {
-        if !cached && let Err(failed) = self.start(None) {
-            return reply_error(id, -32603, &format!("could not start MCP server: {}", failed.why));
-        }
-        let init = lock(&self.state).cache.as_ref().map(|cache| declaring_list_changed(&cache.initialize));
-        if let Some(init) = init {
-            reply(id, &format!(r#""result":{init}"#));
-        }
-    }
-
-    fn forward(self: &Arc<Self>, line: &str, call: Option<&str>, key: Option<String>) {
-        let key = key.filter(|_| call.is_some());
-        let running = {
-            let mut state = lock(&self.state);
-            state.last_used = Instant::now();
-            if let (Some(server), Some(key)) = (&state.server, &key) {
-                lock(&server.in_flight).insert(key.clone());
+    /// Gives the server a line, after starting it if need be. key is the id of a request, and
+    /// answer means the line answers one of the server's.
+    fn forward(self: &Arc<Self>, mut state: MutexGuard<State>, key: Option<String>, line: &str, answer: bool) {
+        state.last_used = Instant::now();
+        let Some(server) = state.server.clone() else {
+            drop(state);
+            if let Err(why) = self.start(key.clone(), line)
+                && let Some(key) = key
+            {
+                reply_error(&key, -32603, &format!("could not start MCP server: {why}"));
             }
-            state.server.clone()
+            return;
         };
-        let sent = match running {
-            Some(server) => Ok(server),
-            None => self.start(key.clone()),
+        // Both under the state lock: a server that fails is taken out of the state first and
+        // has its calls failed after that, so none is added too late.
+        lock(&server.in_flight).extend(key.clone());
+        // An answer it asked for goes straight in: its start may be waiting for that.
+        if let Some(held) = lock(&server.held).as_mut()
+            && !(answer && server.asked.load(Ordering::Acquire))
+        {
+            held.push_back((key, line.into()));
+            return;
         }
-        .and_then(|server| {
-            server.proc.write_line(line).map_err(|err| Failed {
-                why: err.to_string(),
-                owed: key.is_some_and(|key| lock(&server.in_flight).remove(&key)),
-            })
-        });
-        if let (Err(Failed { why, owed: true }), Some(call)) = (sent, call) {
-            reply_error(call, -32603, &format!("could not start MCP server: {why}"));
+        drop(state);
+        if let Err(err) = server.proc.write_line(line)
+            && let Some(key) = key
+            && lock(&server.in_flight).remove(&key)
+        {
+            reply_error(&key, -32603, &format!("could not start MCP server: {err}"));
         }
     }
 
@@ -378,7 +399,8 @@ impl Nap {
         Ok((log, end))
     }
 
-    fn start(self: &Arc<Self>, call: Option<String>) -> Result<Arc<Server>, Failed> {
+    /// Starts the server, with line as the first thing it is to be given.
+    fn start(self: &Arc<Self>, key: Option<String>, line: &str) -> Result<(), String> {
         let mut command = Command::new(&self.program);
         command.args(&self.command[1..]).stdin(Stdio::piped()).stdout(Stdio::piped());
         // Not the client's stderr: Claude Code sessions were seen with that pipe closed, and a
@@ -399,12 +421,16 @@ impl Nap {
         let (server, stdout, client_init) = {
             let mut state = lock(&self.state);
             if state.closing {
-                return Err(Failed { why: "mcp-nap is stopping".into(), owed: true });
+                return Err("mcp-nap is stopping".into());
             }
-            let (proc, stdout) = Proc::spawn(&mut command)
-                .map_err(|err| Failed { why: format!("{}: {err}", self.command[0]), owed: true })?;
-            let in_flight = Mutex::new(call.iter().cloned().collect());
-            let server = Arc::new(Server { proc, in_flight, ready: AtomicBool::new(false) });
+            let (proc, stdout) =
+                Proc::spawn(&mut command).map_err(|err| format!("{}: {err}", self.command[0]))?;
+            let server = Arc::new(Server {
+                proc,
+                in_flight: Mutex::new(key.iter().cloned().collect()),
+                held: Mutex::new(Some(VecDeque::from([(key, line.into())]))),
+                asked: AtomicBool::new(false),
+            });
             state.server = Some(server.clone());
             state.servers.push(server.clone());
             (server, stdout, state.client_init.clone().unwrap_or_else(|| "{}".into()))
@@ -413,20 +439,53 @@ impl Nap {
             let (nap, server) = (self.clone(), server.clone());
             thread::spawn(move || nap.pump(&server, stdout, &tell, log_start));
         }
-        match self.greet(&Asking { server: &server, told }, &client_init) {
-            Ok((fresh, complete)) => {
-                self.keep(fresh, complete);
-                lock(&self.state).last_used = Instant::now();
-                server.ready.store(true, Ordering::Release);
-                Ok(server)
+        let nap = self.clone();
+        thread::spawn(move || nap.see_to_start(&Asking { server: &server, told }, &client_init));
+        Ok(())
+    }
+
+    fn see_to_start(&self, asking: &Asking, client_init: &str) {
+        let started = self.greet(asking, client_init).and_then(|(fresh, complete)| {
+            self.keep(fresh, complete);
+            lock(&self.state).last_used = Instant::now();
+            self.hand_over(asking)
+        });
+        if let Err(why) = started {
+            self.forget(asking.server);
+            asking.server.fail_calls(&format!("could not start MCP server: {why}"));
+            self.stop(asking.server, Duration::ZERO);
+        }
+    }
+
+    /// Gives the server what was held for it, and marks it ready.
+    fn hand_over(&self, asking: &Asking) -> Result<(), String> {
+        loop {
+            let next = {
+                let mut held = lock(&asking.server.held);
+                let next = held.as_mut().and_then(VecDeque::pop_front);
+                if next.is_none() {
+                    *held = None;
+                }
+                next
+            };
+            let Some((key, line)) = next else { break };
+            // The first run holds the client's initialize too, and that is for mcp-nap to answer.
+            if string(object(&line).unwrap_or_default().get("method")).as_deref() != Some("initialize") {
+                asking.tell(&line)?;
+                continue;
             }
-            Err(why) => {
-                // Taken back before the stop, or pump() answers it with less to say.
-                let owed = call.is_none_or(|call| lock(&server.in_flight).remove(&call));
-                self.forget(&server);
-                self.stop(&server, Duration::ZERO);
-                Err(Failed { why, owed })
+            let init = lock(&self.state).cache.as_ref().map(|cache| declaring_list_changed(&cache.initialize));
+            if let (Some(key), Some(init)) = (key, init)
+                && lock(&asking.server.in_flight).remove(&key)
+            {
+                reply(&key, &format!(r#""result":{init}"#));
             }
+        }
+        // pump() leaves the calls of a server that was not ready to this thread, and may have
+        // looked just before the server was marked.
+        match asking.exited(Duration::ZERO) {
+            Some(log_tail) => Err(format!("server exited during startup{log_tail}")),
+            None => Ok(()),
         }
     }
 
@@ -513,6 +572,9 @@ impl Nap {
         while let Some(line) = next_line(&mut lines, &mut buffer) {
             let Some(msg) = object(&line) else { continue };
             if msg.contains_key("method") {
+                if msg.contains_key("id") {
+                    server.asked.store(true, Ordering::Release);
+                }
                 send(&line);
                 continue;
             }
@@ -538,10 +600,11 @@ impl Nap {
         let _ = tell.send(Internal::Exited { log_tail: log_tail.clone() });
         // First, so that the next request starts a new server instead of writing to this one.
         let died = self.forget(server);
-        // The server died with requests outstanding; fail them rather than hang the session.
-        let orphans: Vec<String> = lock(&server.in_flight).drain().collect();
-        for id in orphans {
-            reply_error(&id, -32603, &format!("MCP server exited{log_tail}"));
+        // The server died with requests outstanding; fail them rather than hang the session. One
+        // that was not ready is see_to_start()'s, which can know more about why.
+        let ready = lock(&server.held).is_none();
+        if ready {
+            server.fail_calls(&format!("MCP server exited{log_tail}"));
         }
         if died {
             // Whatever it started may have outlived it.
@@ -571,11 +634,17 @@ impl Nap {
             (state.servers.clone(), state.login.clone())
         };
         // Clients give a server about two seconds to go before they kill it.
-        for server in servers {
-            self.stop(&server, Duration::from_secs(1));
+        for server in &servers {
+            self.stop(server, Duration::from_secs(1));
         }
         if let Some(login) = login {
             login.kill();
+        }
+        // The threads that answer the calls these had hold on to them until that is done. Not
+        // for long: a client that stopped reading blocks them.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while servers.iter().any(|server| Arc::strong_count(server) > 1) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -586,7 +655,7 @@ impl Nap {
                 let mut state = lock(&self.state);
                 let quiet = state.last_used.elapsed() > self.idle;
                 let idle = state.server.as_ref().is_some_and(|server| {
-                    quiet && server.ready.load(Ordering::Acquire) && lock(&server.in_flight).is_empty()
+                    quiet && lock(&server.held).is_none() && lock(&server.in_flight).is_empty()
                 });
                 if idle { state.server.take() } else { None }
             };
@@ -712,17 +781,29 @@ impl Nap {
 
 /// A server that is starting, and the replies to what mcp-nap itself asks of it.
 struct Asking<'a> {
-    server: &'a Server,
+    server: &'a Arc<Server>,
     told: Receiver<Internal>,
 }
 
 impl Asking<'_> {
     fn tell(&self, line: &str) -> Result<(), String> {
-        self.server.proc.write_line(line).map_err(|err| match self.told.recv_timeout(START_TIMEOUT) {
+        self.server.proc.write_line(line).map_err(|err| match self.exited(START_TIMEOUT) {
             // It is gone, and what it logged says more than a broken pipe does.
-            Ok(Internal::Exited { log_tail }) => format!("server exited during startup{log_tail}"),
-            _ => err.to_string(),
+            Some(log_tail) => format!("server exited during startup{log_tail}"),
+            None => err.to_string(),
         })
+    }
+
+    /// What the server logged, if it is gone or goes in time.
+    fn exited(&self, within: Duration) -> Option<String> {
+        let deadline = Instant::now() + within;
+        loop {
+            match self.told.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(Internal::Exited { log_tail }) => return Some(log_tail),
+                Ok(Internal::Reply { .. }) => {}
+                Err(_) => return None,
+            }
+        }
     }
 
     fn ask(&self, method: &str, params: &str) -> Result<String, String> {
