@@ -2,10 +2,11 @@
 //!
 //!     mcp-nap <name> [--idle SECONDS] [--reauth ARG] -- <command> [args...]
 //!
-//! proxy.rs is that stand-in, config.rs edits the clients' configs to run through it, and
-//! process.rs starts and ends programs for both.
+//! proxy.rs is that stand-in, config.rs edits the clients' configs to run through it, process.rs
+//! starts and ends programs for both, and doctor.rs lists the servers running now.
 
 mod config;
+mod doctor;
 mod process;
 mod proxy;
 
@@ -15,8 +16,10 @@ const USAGE: &str = "\
 usage: mcp-nap setup [--undo] [--yes]
        mcp-nap wrap [NAME...] [--idle SECONDS] [--client cursor|vscode] [--dry-run]
        mcp-nap unwrap [NAME...] [--client cursor|vscode] [--dry-run]
+       mcp-nap doctor
        mcp-nap <name> [--idle SECONDS] [--reauth ARG] -- <command> [args...]
 
+doctor lists the MCP servers running now and the memory they hold, and changes nothing.
 setup shows what it would wrap in Claude Code, Cursor and VS Code, and asks first.
 --idle defaults to 600 seconds, or to 0 for a browser server; 0 never stops it. Without
 --client, wrap and unwrap edit Claude Code's user servers through `claude mcp`.";
@@ -34,19 +37,20 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
     let first = args.first().map_or("", String::as_str);
     let asks_help = |arg: Option<&String>| arg.is_some_and(|a| a == "--help" || a == "-h");
     let split = args.iter().position(|arg| arg == "--");
-    let edits = matches!(first, "setup" | "wrap" | "unwrap") && split.is_none();
+    let is_command = matches!(first, "setup" | "wrap" | "unwrap" | "doctor") && split.is_none();
     if first == "--version" {
         config::say(&format!("mcp-nap {}", env!("CARGO_PKG_VERSION")));
         return Ok(());
     }
-    if asks_help(args.first()) || edits && asks_help(args.get(1)) {
+    if asks_help(args.first()) || is_command && asks_help(args.get(1)) {
         config::say(USAGE);
         return Ok(());
     }
-    if edits {
+    if is_command {
         let command = args.remove(0);
         let done = match command.as_str() {
             "setup" => config::setup(args),
+            "doctor" => doctor::run(args),
             _ => config::rewrite(&command, args),
         };
         return done.map_err(|why| format!("mcp-nap: {why}"));
