@@ -11,6 +11,7 @@ use serde_json::ser::{PrettyFormatter, Serializer};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
+use crate::look::{self, Eye};
 use crate::process::{find, home, on_path};
 use crate::{option, seconds};
 
@@ -572,6 +573,7 @@ pub fn setup(args: Vec<String>) -> Result<(), String> {
     if let Some(name) = others.first() {
         return Err(format!("setup takes every server; for {name} alone use `mcp-nap wrap {name}`, without --yes"));
     }
+    look::logo();
     let command = if undo { "unwrap" } else { "wrap" };
     let clients = [CLAUDE, CURSOR, VSCODE];
     let present: Vec<&Client> = clients.iter().filter(|client| client.path().exists()).collect();
@@ -646,6 +648,7 @@ pub fn setup(args: Vec<String>) -> Result<(), String> {
 fn show(choice: &Choice, undo: bool) -> bool {
     let names = choice.changed.iter().map(|(name, _)| name).chain(choice.left.iter().map(|(name, _)| name));
     let width = names.map(|name| name.chars().count()).max().unwrap_or(0);
+    let eye = look::mark(if undo { Eye::Bare } else { Eye::Asleep });
     for (name, _) in &choice.changed {
         let fate = if undo {
             "back to its own command"
@@ -654,10 +657,10 @@ fn show(choice: &Choice, undo: bool) -> bool {
         } else {
             "sleeps until called, and again after 10 quiet minutes"
         };
-        say(&format!("  {name:width$}  {fate}"));
+        say(&format!("  {name:width$}  {eye}{fate}"));
     }
     for (name, why) in &choice.left {
-        say(&format!("  {name:width$}  left alone: {why}"));
+        say(&look::dim(&format!("  {name:width$}  left alone: {why}")));
     }
     if choice.changed.is_empty() {
         say("  nothing to change");
