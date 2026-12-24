@@ -11,6 +11,7 @@ use serde_json::ser::{PrettyFormatter, Serializer};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
+use crate::doctor::printable;
 use crate::look;
 use crate::process::{find, home, on_path};
 use crate::{option, seconds};
@@ -214,8 +215,8 @@ fn unwrap_entry(entry: &Entry, own: &[String], backups: &[Value]) -> Value {
     unwrapped.into()
 }
 
-/// A server's entry in each backup, newest first.
-fn saved_entries(path: &Path, key: &str, name: &str) -> Vec<Value> {
+/// The servers in each backup, newest first.
+fn saved_servers(path: &Path, key: &str) -> Vec<Entry> {
     let prefix = format!("{}.mcp-nap-", path.file_name().unwrap_or_default().to_string_lossy());
     let folder = fs::read_dir(path.parent().unwrap_or(Path::new("."))).into_iter().flatten().flatten();
     let mut backups: Vec<PathBuf> = folder
@@ -223,13 +224,12 @@ fn saved_entries(path: &Path, key: &str, name: &str) -> Vec<Value> {
         .map(|file| file.path())
         .collect();
     backups.sort();
-    let entry = |backup: &PathBuf| {
+    let servers = |backup: &PathBuf| {
         let text = fs::read_to_string(backup).ok()?;
         let saved: BTreeMap<String, &RawValue> = serde_json::from_str(&text).ok()?;
-        let mut servers: Entry = serde_json::from_str(saved.get(key)?.get()).ok()?;
-        servers.remove(name)
+        serde_json::from_str(saved.get(key)?.get()).ok()
     };
-    backups.iter().rev().filter_map(entry).collect()
+    backups.iter().rev().filter_map(servers).collect()
 }
 
 /// The new entry of every server that wrap or unwrap would change, and why it would leave the
@@ -275,7 +275,8 @@ pub fn choose(command: &str, client: &Client, config: &Config, names: &[String],
                 choice.changed.push((name.clone(), wrap_entry(name, entry, &words, idle)));
             }
             Some(("mcp-nap", own)) => {
-                let backups = saved_entries(&config.path, client.key, name);
+                let saved = saved_servers(&config.path, client.key);
+                let backups: Vec<Value> = saved.into_iter().filter_map(|mut servers| servers.remove(name)).collect();
                 choice.changed.push((name.clone(), unwrap_entry(entry, own, &backups)));
             }
             _ if !names.is_empty() => leave("not run by mcp-nap".into()),
@@ -527,7 +528,7 @@ pub fn replace_file(path: &Path, text: &str, mode: Option<u32>) -> io::Result<()
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     // A fresh name, opened 0600 and only if nothing is there, so the text, tokens and all, is
     // never readable by others and a link planted there is never written through. Not
-    // path + ".mcp-nap-...": saved_entries reads every file named like that.
+    // path + ".mcp-nap-...": saved_servers reads every file named like that.
     let (tmp, mut file) = (0u32..)
         .find_map(|n| {
             let nanos = std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.subsec_nanos());
@@ -641,6 +642,40 @@ pub fn setup(args: Vec<String>) -> Result<(), String> {
         say("mcp-nap is not on your PATH yet: `uv tool update-shell` adds it for new shells.");
     }
     say(&format!("To put it all back: {} setup --undo", if found { "mcp-nap".into() } else { nap.join(" ") }));
+    Ok(())
+}
+
+/// Names the servers added since the last wrap, as a Claude Code hook shows a message to the
+/// user, and changes nothing. One that a backup already has was left bare on purpose.
+pub fn remind(args: Vec<String>) -> Result<(), String> {
+    if let Some(extra) = args.first() {
+        return Err(format!("remind takes no arguments, not {extra}"));
+    }
+    let mut new: Vec<String> = Vec::new();
+    for client in [CLAUDE, CURSOR, VSCODE] {
+        // It runs at every session start, so a config it cannot read is not worth a word.
+        let Ok(config) = load(&client) else { continue };
+        let wrapped = |entry: &Value| stdio_words(entry).is_some_and(|words| runner(&words).is_some());
+        let saved = saved_servers(&config.path, client.key);
+        if saved.is_empty() || !config.servers.values().any(wrapped) {
+            continue;
+        }
+        for (name, _) in choose("wrap", &client, &config, &[], None).changed {
+            if !new.contains(&name) && !saved.iter().any(|servers| servers.contains_key(&name)) {
+                new.push(name);
+            }
+        }
+    }
+    if new.is_empty() {
+        return Ok(());
+    }
+    let (many, them) = if new.len() == 1 { ("server is", "it") } else { ("servers are", "them") };
+    let message = format!(
+        "mcp-nap: {} new {many} not wrapped ({}). To wrap {them}: mcp-nap setup",
+        new.len(),
+        printable(&new.join(", "))
+    );
+    say(&serde_json::json!({ "systemMessage": message }).to_string());
     Ok(())
 }
 

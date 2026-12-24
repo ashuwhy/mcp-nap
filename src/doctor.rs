@@ -12,6 +12,7 @@ use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
 use crate::config::{CLAUDE, CURSOR, VSCODE, choose, load, runner, say, stdio_words};
+use crate::look::{self, Eye, mark};
 use crate::process::home;
 
 struct Proc {
@@ -92,6 +93,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
     }
     let (sections, servers) = configured();
     let copies = copies(&table, &servers);
+    look::logo();
     say(&report(&Facts { sections, servers, copies }));
     Ok(())
 }
@@ -494,16 +496,20 @@ fn count(copies: &[&Copy]) -> String {
 
 fn states(copies: &[&Copy]) -> String {
     let of = |state| copies.iter().filter(|copy| copy.state == state).count();
-    let all = [(of(State::Bare), "bare"), (of(State::Asleep), "asleep"), (of(State::Awake), "awake")];
-    let present: Vec<_> = all.into_iter().filter(|(many, _)| *many > 0).collect();
+    let all = [
+        (of(State::Bare), Eye::Bare, "bare"),
+        (of(State::Asleep), Eye::Asleep, "asleep"),
+        (of(State::Awake), Eye::Awake, "awake"),
+    ];
+    let present: Vec<_> = all.into_iter().filter(|(many, ..)| *many > 0).collect();
     match present[..] {
-        [(_, only)] => only.into(),
-        _ => present.iter().map(|(many, state)| format!("{many} {state}")).collect::<Vec<_>>().join(", "),
+        [(_, eye, only)] => format!("{}{only}", mark(eye)),
+        _ => present.iter().map(|(many, eye, state)| format!("{}{many} {state}", mark(*eye))).collect::<Vec<_>>().join(", "),
     }
 }
 
 /// A server's name could hold an escape code for the terminal.
-fn printable(name: &str) -> String {
+pub fn printable(name: &str) -> String {
     name.replace(char::is_control, "?")
 }
 
@@ -538,14 +544,16 @@ fn report(facts: &Facts) -> String {
             };
             rows.push((printable(known), row));
         }
-        let wide = |text: &String| text.chars().count();
+        let wide = |text: &String| look::width(text);
         let first = rows.iter().map(|(name, _)| wide(name)).max().unwrap_or(0);
         let running = || rows.iter().filter(|(_, row)| !row[1].is_empty());
         let second = running().map(|(_, row)| wide(&row[0])).max().unwrap_or(0);
         let third = running().map(|(_, row)| wide(&row[1])).max().unwrap_or(0);
         let fourth = running().map(|(_, row)| wide(&row[2])).max().unwrap_or(0);
         for (name, [copies, state, size]) in &rows {
-            let row = format!("  {name:first$}  {copies:second$}  {state:third$}  {size:>fourth$}");
+            // format! would count the colour codes of a mark as columns.
+            let pad = " ".repeat(third.saturating_sub(wide(state)));
+            let row = format!("  {name:first$}  {copies:second$}  {state}{pad}  {size:>fourth$}");
             lines.push(row.trim_end().to_owned());
         }
     }

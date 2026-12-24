@@ -12,7 +12,7 @@ It makes no network connections of its own. It starts your servers, `claude mcp`
 
 ### Config files
 
-Only `setup`, `wrap` and `unwrap` change these:
+Only `setup`, `wrap` and `unwrap` change these. `doctor` and `remind` read them and write nothing:
 
 - Claude Code: `~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json`, through `claude mcp`.
 - Cursor: `~/.cursor/mcp.json`.
@@ -28,7 +28,7 @@ Before a change, the whole config is copied next to itself as `<name>.mcp-nap-<d
 
 Both are in `~/.cache/mcp-nap`, or `$XDG_CACHE_HOME/mcp-nap`. On macOS and Linux the folder is mode 0700 and the files 0600. On Windows mcp-nap sets no permissions, so they get those of the folder they are in.
 
-- `<name>.json` is the cache: the server's command and arguments, which can carry a token, and its `initialize`, tool, resource and prompt list replies. The entry's `env` is not written to it.
+- `<name>-<hash>.json` is the cache, one for each command: the server's command and arguments, which can carry a token, and its `initialize`, tool, resource and prompt list replies. The entry's `env` is not written to it.
 - `<name>.log` is the server's stderr, so it holds whatever the server prints. It is emptied at a server start once it passes 1 MB. When a server exits or fails to start, its last lines go into the error your client shows.
 
 ## Known exposure through `ps`

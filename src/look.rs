@@ -49,7 +49,8 @@ fn ink() -> Ink {
     static INK: OnceLock<Ink> = OnceLock::new();
     *INK.get_or_init(|| {
         let set = |name| std::env::var(name).unwrap_or_default();
-        if !io::stdout().is_terminal() || set("TERM") == "dumb" || !takes_escapes() {
+        // cargo test at a terminal would otherwise see the marks in what it compares.
+        if cfg!(test) || !io::stdout().is_terminal() || set("TERM") == "dumb" || !takes_escapes() {
             Ink::Plain
         } else if std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()) {
             Ink::Mono
@@ -84,6 +85,12 @@ pub fn mark(eye: Eye) -> String {
     }
     let glyph = eye.glyph();
     format!("{} ", if let Eye::Awake = eye { amber(glyph) } else { glyph.into() })
+}
+
+/// The columns a text takes, without its colour codes.
+pub fn width(text: &str) -> usize {
+    let codes = text.split('\x1b').skip(1).filter_map(|code| code.find('m'));
+    text.chars().count() - codes.map(|end| end + 2).sum::<usize>()
 }
 
 pub fn dim(text: &str) -> String {
@@ -151,6 +158,12 @@ fn columns() -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colour_codes_take_no_room() {
+        assert_eq!(width("\x1b[38;2;255;184;77m●\x1b[0m 1 awake"), 9);
+        assert_eq!(width("mum"), 3);
+    }
 
     #[test]
     fn the_logo_fits_the_width_it_asks_for() {

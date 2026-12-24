@@ -15,7 +15,7 @@ Your MCP servers sleep until you call a tool.
 
 Claude Code, Cursor and VS Code each start their own copies of every stdio MCP server long before anything calls one, and keep them running. mcp-nap stands in for each server, answers the client's startup requests from a cache, and starts the real server only when one of its tools is called. After 10 quiet minutes it stops it again.
 
-It saves memory, not tokens: the model sees the same tool list either way. It's one 600 KB program that holds about 2 MB per sleeping server.
+It saves memory, not tokens: the model sees the same tool list either way. It's one 750 KB program that holds about 2 MB per sleeping server.
 
 ## Check first
 
@@ -64,6 +64,22 @@ It keeps my MCP servers asleep until one is needed, so they stop using my RAM.
 3. If I say yes, run `mcp-nap setup --yes`. If I want only some, run `mcp-nap wrap NAME...`, with `--client cursor` or `--client vscode` for those two.
 4. Tell me in simple words what changed, what I have to restart, and that `mcp-nap setup --undo` puts it all back.
 ```
+
+### Added a server later?
+
+New servers are not wrapped by themselves. Run `mcp-nap setup` again: it wraps the new ones and leaves the rest as they are.
+
+Claude Code can remind you. Add this to `~/.claude/settings.json`, next to any hooks you already have there:
+
+```json
+"hooks": {
+  "SessionStart": [
+    { "matcher": "startup", "hooks": [{ "type": "command", "command": "mcp-nap remind" }] }
+  ]
+}
+```
+
+A new session then says so when a server was added since the last wrap, in any of the three clients. It changes nothing, and stays quiet about servers you left out of `wrap`.
 
 ### One client or a few servers
 
@@ -138,7 +154,7 @@ mcp-nap is a plain stdio server, so any client that runs stdio servers can use i
 }
 ```
 
-The first argument names the cache file, so give each server its own. If the client doesn't see your shell's PATH, use the full path that `command -v mcp-nap` prints. (`wrap` already writes the full path.)
+The first argument names the log and the cache, so give each server its own. If the client doesn't see your shell's PATH, use the full path that `command -v mcp-nap` prints. (`wrap` already writes the full path.)
 
 ## How it works
 
