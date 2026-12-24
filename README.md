@@ -13,10 +13,6 @@ Your MCP servers sleep until you call a tool.
 
 <img src="https://raw.githubusercontent.com/ashuwhy/mcp-nap/main/assets/demo.webp" alt="Six MCP servers all running. mcp-nap sweeps across and puts them to sleep, then wakes only the one being used. Five sessions of four servers go from 3984 MB to 42 MB." width="800">
 
-The whole film, 29 seconds with sound:
-
-https://github.com/user-attachments/assets/ebe97b5c-4145-4e8d-b359-2a406b7b6d03
-
 Claude Code, Cursor and VS Code each start their own copies of every stdio MCP server long before anything calls one, and keep them running. mcp-nap stands in for each server, answers the client's startup requests from a cache, and starts the real server only when one of its tools is called. After 10 quiet minutes it stops it again.
 
 It saves memory, not tokens: the model sees the same tool list either way. It's one 600 KB program that holds about 2 MB per sleeping server.
