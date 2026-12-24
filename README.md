@@ -17,6 +17,30 @@ Claude Code, Cursor and VS Code each start their own copies of every stdio MCP s
 
 It saves memory, not tokens: the model sees the same tool list either way. It's one 600 KB program that holds about 2 MB per sleeping server.
 
+## Check first
+
+```bash
+uvx mcp-nap doctor
+```
+
+It lists the server copies running right now and the memory they hold, and changes nothing. An example, with made-up numbers:
+
+```text
+Claude Code  ~/.claude.json
+  playwright  3 copies  bare               612 MB
+  shadcn      3 copies  2 asleep, 1 awake  131 MB
+  mui         not running
+Cursor  ~/.cursor/mcp.json
+  playwright  1 copy  bare  204 MB
+VS Code  no mcp.json
+
+Left by closed sessions: 2 copies, 380 MB
+  playwright  pids 4121 5550
+Total: 9 copies, 1327 MB resident
+```
+
+`bare` runs without mcp-nap, `asleep` is a wrapper with no server under it, `awake` has one. It prints server names but never a command line or an env value, so you can paste it in an issue.
+
 ## Install
 
 ```bash
