@@ -1,4 +1,4 @@
-# Builds the wheel for every platform. On a version tag it also makes the GitHub release.
+# Builds the wheel for every platform. On a version tag it also publishes to PyPI and on GitHub.
 name: release
 
 on:
@@ -90,9 +90,28 @@ jobs:
           docker run --init --rm -v "$PWD:/repo:ro" -w /repo python:3.13-alpine sh -c \
             'pip install -q --root-user-action=ignore --no-index --find-links dist mcp-nap && MCP_NAP=$(which mcp-nap) python -m unittest'
 
-  release:
+  pypi:
     if: github.ref_type == 'tag'
     needs: [installed, sdist]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/project/mcp-nap/
+    permissions:
+      # Trusted publishing: PyPI swaps this job's OIDC token for an upload token.
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@v1.14.3
+
+  # After PyPI, so there is no release of a version that uvx cannot install.
+  release:
+    if: github.ref_type == 'tag'
+    needs: pypi
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
