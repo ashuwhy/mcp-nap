@@ -354,7 +354,8 @@ impl Seen<'_> {
 
     fn runs(&self, server: &Server) -> bool {
         let telling = telling_words(&server.own);
-        let Some(package) = telling.first() else { return false };
+        // Inline code leaves no word to go by, but a wrapper also carries the server's name.
+        let Some(package) = telling.first() else { return server.wrapped && self.names(server) };
         if !self.wrapper && !self.could_run(&server.own) {
             return false;
         }
@@ -363,6 +364,11 @@ impl Seen<'_> {
         // npm puts *** in its process title for what looks like a secret.
         let hides = self.text.starts_with("npm ") && self.text.contains("***");
         named && (hides || telling[1..].iter().all(|word| holds(self.text, word)))
+    }
+
+    /// Whether this is a wrapper started under the server's name.
+    fn names(&self, server: &Server) -> bool {
+        self.wrapper && self.words.iter().take_while(|word| *word != "--").any(|word| *word == server.name)
     }
 
     /// An editor or a grep with the server's name in its arguments is not a copy, and neither is
@@ -456,7 +462,7 @@ fn copies(table: &Table, servers: &[Server]) -> Vec<Copy> {
         };
         let fit = |i: &usize| {
             let (seen, server) = (&seen[pid], &servers[*i]);
-            let named = seen.wrapper && seen.words.iter().take_while(|word| *word != "--").any(|word| *word == server.name);
+            let named = seen.names(server);
             let words = server.own.iter().filter(|word| holds(seen.text, word)).count();
             (place == Place::Under(server.client), named, words, Reverse(*i))
         };
@@ -851,6 +857,16 @@ mod tests {
         ]);
         let found: Vec<_> = copies(&table, &playwright()).iter().map(|c| (c.pid, c.state, c.kb)).collect();
         assert_eq!(found, [(30, State::Asleep, 11), (40, State::Awake, 16), (50, State::Asleep, 4)]);
+    }
+
+    #[test]
+    fn a_wrapper_around_inline_code_is_known_by_its_name() {
+        let own = ["python3", "-c", "FastMCP(\"demo\").run()"].map(String::from).to_vec();
+        let demo = Server { client: CLAUDE.title, name: "demo".into(), own, wrapped: true, wrappable: false, listed: true };
+        let line = "/home/me/.local/bin/mcp-nap demo -- python3 -c FastMCP(\"demo\").run()";
+        let other = "/home/me/.local/bin/mcp-nap other -- python3 -c print()";
+        let found = copies(&table(&[(10, 1, 9, "claude"), (11, 10, 2000, line), (12, 10, 2000, other)]), &[demo]);
+        assert_eq!(found.iter().map(|copy| copy.pid).collect::<Vec<_>>(), [11]);
     }
 
     #[test]
