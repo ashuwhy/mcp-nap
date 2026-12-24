@@ -146,6 +146,8 @@ class Lazy:
             self.send_child(child, {"jsonrpc": "2.0", "id": INIT_ID, "method": "initialize",
                                     "params": self.client_init})
             init = self.await_internal(INIT_ID)
+            if "error" in init:
+                raise OSError("it refused initialize: " + refusal(init["error"]))
         except (queue.Empty, OSError):
             # A server that exited has already been cleared from self.child by pump_child.
             self.child = None
@@ -445,6 +447,14 @@ def leave(signum, frame):
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), signal.SIG_IGN)
     sys.exit(128 + signum)
+
+
+def refusal(error):
+    supported = (error.get("data") or {}).get("supported") if isinstance(error.get("data"), dict) else None
+    if not supported:
+        return error.get("message", "no reason given")
+    return ("%s. It speaks MCP %s, which mcp-nap cannot put to sleep yet; `mcp-nap unwrap` "
+            "puts the server back as it was" % (error.get("message"), ", ".join(supported)))
 
 
 def is_code(path):
