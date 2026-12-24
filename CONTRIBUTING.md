@@ -21,7 +21,7 @@ uv tool install --force --reinstall --refresh .
 
 ## Keep in mind
 
-- `src/proxy.rs` stands in for a server, `src/config.rs` edits the clients' configs, `src/process.rs` starts and ends programs. Every wrapped server costs one of these processes, so a dependency or a buffer that adds memory needs a good reason.
+- `src/proxy.rs` stands in for a server, `src/config.rs` edits the clients' configs, `src/process.rs` starts and ends programs, `src/doctor.rs` lists what runs now, `src/look.rs` has the logo and marks for a terminal. Every wrapped server costs one of these processes, so a dependency or a buffer that adds memory needs a good reason.
 - A bug fix comes with a test that fails without it.
 - `wrap` edits config files people care about. Anything that touches them needs a backup first and an `unwrap` that gives the same bytes back.
 - CI runs the tests on Linux, macOS and Windows.

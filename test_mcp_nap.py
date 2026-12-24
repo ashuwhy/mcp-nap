@@ -1702,6 +1702,19 @@ class Terminal(unittest.TestCase):
                 self.assertTrue(shown.startswith("\u2588\u2588"), shown)
                 self.assertIn("\x1b[38;2;255;184;77m", shown)
 
+    def test_doctor_marks_each_state_at_a_terminal(self):
+        line = [sys.executable, "-c", "import sys; sys.stdin.read()", "@example/eye-doctor"]
+        with open(os.path.join(self.home, ".claude.json"), "w") as f:
+            json.dump({"mcpServers": {"eye": {"command": line[0], "args": line[1:]}}}, f)
+        claude = os.path.join(self.home, "claude")
+        os.symlink("/bin/bash", claude)
+        client = subprocess.Popen([claude, "-c", '"$@"; exit', "-", *line], stdin=subprocess.PIPE)
+        self.addCleanup(client.communicate)
+        time.sleep(0.5)
+        shown = self.shown("doctor")
+        self.assertTrue(shown.startswith("\u2588\u2588"), shown)
+        self.assertRegex(shown, r"eye  1 copy  \u25cb bare  +\d+ MB")
+
     def test_the_logo_is_one_line_below_60_columns(self):
         self.assertIn("\u2588", self.shown("--help", columns=60))
         # 0 is a terminal that does not know its size.
@@ -1725,6 +1738,54 @@ class Terminal(unittest.TestCase):
         self.assertRegex(self.shown("--version"), r"^mcp-nap [\d.]+\n$")
         for name in ("files", "setup"):
             self.assertEqual(self.shown(name, "--", sys.executable, "-c", "pass"), "")
+
+
+class Remind(unittest.TestCase):
+    """mcp-nap remind, as Claude Code's SessionStart hook runs it."""
+
+    setUp = WrapUnwrap.setUp
+    write_config = WrapUnwrap.write_config
+
+    def remind(self):
+        before = sorted(os.listdir(self.home))
+        run = subprocess.run([NAP, "remind"], env=self.env, input='{"source": "startup"}',
+                             capture_output=True, encoding="utf-8", timeout=30)
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+        self.assertEqual(sorted(os.listdir(self.home)), before)
+        return run.stdout
+
+    def add(self, **servers):
+        with open(self.config) as f:
+            config = json.load(f)
+        config["mcpServers"].update(servers)
+        with open(self.config, "w") as f:
+            json.dump(config, f)
+
+    def wrap(self, *names):
+        subprocess.run([NAP, "wrap", *names], env=self.env, check=True, capture_output=True, timeout=60)
+
+    def test_it_names_servers_added_since_the_last_wrap(self):
+        self.write_config({"old": {"command": "npx", "args": ["old"]}})
+        self.assertEqual(self.remind(), "")
+        self.wrap()
+        self.assertEqual(self.remind(), "")
+        self.add(new={"command": "npx", "args": ["-y", "new", "--key=sk-live-1"]},
+                 remote={"type": "http", "url": "https://mcp.example.com/mcp"})
+        self.assertEqual(json.loads(self.remind()), {
+            "systemMessage": "mcp-nap: 1 new server is not wrapped (new). To wrap it: mcp-nap setup"})
+        self.wrap()
+        self.assertEqual(self.remind(), "")
+
+    def test_a_server_left_bare_on_purpose_is_not_brought_up(self):
+        self.write_config({"old": {"command": "npx", "args": ["old"]},
+                           "bare": {"command": "npx", "args": ["bare"]}})
+        self.wrap("old")
+        self.assertEqual(self.remind(), "")
+
+    def test_a_config_it_cannot_read_is_passed_over(self):
+        with open(self.config, "w") as f:
+            f.write("{")
+        self.assertEqual(self.remind(), "")
 
 
 class CursorWrap(unittest.TestCase):
