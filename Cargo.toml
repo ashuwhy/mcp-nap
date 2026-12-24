@@ -9,7 +9,8 @@ repository = "https://github.com/ashuwhy/mcp-nap"
 readme = "README.md"
 keywords = ["mcp", "claude-code", "cursor", "vscode", "memory"]
 categories = ["command-line-utilities", "development-tools"]
-include = ["src/**", "README.md", "LICENSE"]
+# Without the leading slash a name matches at any depth, ignored folders included.
+include = ["/src/**", "/README.md", "/LICENSE"]
 
 [dependencies]
 serde = { version = "1", default-features = false }
