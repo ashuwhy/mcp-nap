@@ -215,6 +215,11 @@ class CachedToolList(unittest.TestCase):
         with open(os.path.join(self.home, "starts.log")) as log:
             return len(log.readlines())
 
+    def cache_file(self):
+        folder = os.path.join(self.home, ".cache", "mcp-nap")
+        [name] = [name for name in os.listdir(folder) if name.endswith(".json")]
+        return os.path.join(folder, name)
+
     def received(self):
         """The requests each start of the server got, one list per start."""
         runs = []
@@ -294,6 +299,47 @@ class CachedToolList(unittest.TestCase):
         session = self.open([self.cmd[0], self.cmd[1], other_tools])
         self.assertIn("attachments", session.tool_schema("createDraft")["properties"])
 
+    def test_two_servers_with_the_same_name_keep_a_cache_each(self):
+        # A "db" in one project and another "db" in the next.
+        other_tools = os.path.join(self.home, "other-tools.json")
+        self.ship(DRAFT_V1)
+        self.ship(DRAFT_V2, other_tools)
+        other = [self.cmd[0], self.cmd[1], other_tools]
+        for _ in range(2):
+            self.assertNotIn("attachments", self.open().tool_schema("createDraft")["properties"])
+            self.assertIn("attachments", self.open(other).tool_schema("createDraft")["properties"])
+        self.assertEqual(self.starts(), 2)
+
+    def test_cache_from_before_each_command_had_its_own_is_still_used(self):
+        self.ship(DRAFT_V1)
+        self.first_run()
+        # Where 0.3.0 kept it.
+        old = os.path.join(self.home, ".cache", "mcp-nap", "stand-in.json")
+        os.rename(self.cache_file(), old)
+        for _ in range(2):
+            self.open().tool_schema("createDraft")
+        self.assertEqual(self.starts(), 1)
+        self.assertFalse(os.path.exists(old))
+
+    def test_caches_of_commands_no_longer_used_do_not_pile_up(self):
+        self.ship(DRAFT_V1)
+        self.first_run()
+        folder, first = os.path.split(self.cache_file())
+        # Another server's, whose name starts the same.
+        neighbour = first.replace("stand-in-", "stand-in-prod-")
+        shutil.copy(os.path.join(folder, first), os.path.join(folder, neighbour))
+        for n in range(10):
+            tools = os.path.join(self.home, "tools-%d.json" % n)
+            self.ship(DRAFT_V1, tools)
+            self.open([self.cmd[0], self.cmd[1], tools]).close()
+        names = os.listdir(folder)
+        self.assertEqual(len(names), 10, names)
+        self.assertIn("stand-in.log", names)
+        self.assertIn(neighbour, names)
+        self.assertNotIn(first, names)
+        self.open([self.cmd[0], self.cmd[1], tools])
+        self.assertEqual(self.starts(), 11)
+
     def test_tool_list_sent_in_pages_reaches_the_client_whole(self):
         search = {"name": "search", "inputSchema": {"type": "object"}}
         self.ship({"pages": [DRAFT_V1, [search]]})
@@ -308,7 +354,7 @@ class CachedToolList(unittest.TestCase):
         search = {"name": "search", "inputSchema": {"type": "object"}}
         self.ship({"pages": [DRAFT_V1, [search]]})
         self.first_run()
-        path = os.path.join(self.home, ".cache", "mcp-nap", "stand-in.json")
+        path = self.cache_file()
         with open(path) as f:
             cache = json.load(f)
         cache["tools"] = {"tools": DRAFT_V1, "nextCursor": "1"}
@@ -359,7 +405,8 @@ class CachedToolList(unittest.TestCase):
         session = Session(self.home, self.cmd, xdg_cache=xdg)
         self.addCleanup(session.close)
         session.close()
-        self.assertTrue(os.path.isfile(os.path.join(xdg, "mcp-nap", "stand-in.json")))
+        self.assertIn(".json", [os.path.splitext(name)[1]
+                                for name in os.listdir(os.path.join(xdg, "mcp-nap"))])
         self.assertFalse(os.path.exists(os.path.join(self.home, ".cache")))
 
     @unittest.skipIf(os.name == "nt", "POSIX modes")
@@ -372,8 +419,10 @@ class CachedToolList(unittest.TestCase):
         self.ship(DRAFT_V1)
         self.first_run()
         self.assertEqual(os.stat(cache_dir).st_mode & 0o777, 0o700)
-        self.assertEqual(sorted(os.listdir(cache_dir)), ["stand-in.json", "stand-in.log"])
-        for name in ("stand-in.json", "stand-in.log"):
+        names = os.listdir(cache_dir)
+        self.assertEqual(len(names), 2)
+        self.assertIn("stand-in.log", names)
+        for name in names:
             self.assertEqual(os.stat(os.path.join(cache_dir, name)).st_mode & 0o777, 0o600)
 
     def test_resource_and_prompt_lists_come_from_the_cache(self):
@@ -390,7 +439,7 @@ class CachedToolList(unittest.TestCase):
 
     def test_cache_from_before_resource_lists_is_refilled(self):
         self.first_run_with_lists()
-        path = os.path.join(self.home, ".cache", "mcp-nap", "stand-in.json")
+        path = self.cache_file()
         with open(path) as f:
             cache = json.load(f)
         # The shape 0.1.0 wrote: no resource or prompt lists.

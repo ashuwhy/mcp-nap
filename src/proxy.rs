@@ -9,7 +9,7 @@
 //! A start can take a minute, so a thread of its own sees to it. What the client sends the server
 //! meanwhile is held, and handed over in order once the server is ready.
 //!
-//! The cache belongs to one command, and a file that command names (the server's entry script)
+//! The cache belongs to one name and command, and a file that command names (the server's entry script)
 //! being newer means a rebuild or upgrade, so either change starts the server at initialize to
 //! refill it. A change no named file shows still turns up when the server next starts: the new
 //! lists replace the cache and the client is sent list_changed for each one that differs.
@@ -40,6 +40,8 @@ use crate::process::{Proc, executable, home, lock, on_path, on_stop_signal};
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(600);
 const ID_PREFIX: &str = "mcp-nap-";
+/// Per name: one for each project that has a server called that, and a few old commands.
+const CACHES_KEPT: usize = 8;
 // Claude Code asks for these right after tools/list when the server declares the capability.
 const LISTS: [(&str, &str); 3] = [
     ("resources/list", "resources"),
@@ -209,6 +211,30 @@ fn read_cache(path: &Path, command: &[String]) -> Option<Cache> {
     })
 }
 
+/// The name of the server a cache file belongs to.
+fn cached_name(file: &Path) -> Option<&str> {
+    let (name, hash) = file.file_name()?.to_str()?.strip_suffix(".json")?.rsplit_once('-')?;
+    (hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some(name)
+}
+
+/// Every edit to a command leaves the cache of the old one behind.
+fn drop_old_caches(newest: &Path) {
+    let folder = newest.parent().unwrap_or(Path::new("."));
+    let mut caches: Vec<_> = fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let file = entry.ok()?;
+            let ours = cached_name(&file.path()) == cached_name(newest);
+            ours.then_some((file.metadata().ok()?.modified().ok()?, file.path()))
+        })
+        .collect();
+    caches.sort();
+    for (_, file) in caches.iter().rev().skip(CACHES_KEPT) {
+        let _ = fs::remove_file(file);
+    }
+}
+
 /// The "result" or "error" member of a saved list, ready to go in a reply.
 fn members(object_text: &str) -> &str {
     object_text.trim().trim_start_matches('{').strip_suffix('}').unwrap_or_default()
@@ -219,7 +245,18 @@ impl Nap {
         let cache_home = std::env::var_os("XDG_CACHE_HOME").filter(|dir| !dir.is_empty());
         let folder = cache_home.map_or_else(|| home().join(".cache"), PathBuf::from).join("mcp-nap");
         let name = name.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
-        let cache_path = folder.join(format!("{name}.json"));
+        // FNV-1a, because the hasher in std may change with the Rust release.
+        let hash = json!(command).to_string().bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+        let cache_path = folder.join(format!("{name}-{hash:016x}.json"));
+        let cache = read_cache(&cache_path, &command).or_else(|| {
+            // Up to 0.3.0 all commands with the same name shared this one.
+            let shared = folder.join(format!("{name}.json"));
+            let cache = read_cache(&shared, &command)?;
+            let _ = fs::rename(shared, &cache_path);
+            Some(cache)
+        });
         Nap {
             log_path: folder.join(format!("{name}.log")),
             // On Windows starting "npx" finds npx.exe but not npx.cmd.
@@ -227,7 +264,7 @@ impl Nap {
             idle: Duration::from_secs(idle),
             reauth,
             state: Mutex::new(State {
-                cache: read_cache(&cache_path, &command),
+                cache,
                 server: None,
                 servers: Vec::new(),
                 closing: false,
@@ -544,6 +581,7 @@ impl Nap {
         // The command can carry a token. Without a place to save, the next session asks again.
         let folder = self.cache_path.parent().unwrap_or(Path::new("."));
         let _ = private_folder(folder).and_then(|()| replace_file(&self.cache_path, &text, Some(0o600)));
+        drop_old_caches(&self.cache_path);
         let mut changed = Vec::new();
         if let Some(served) = &lock(&self.state).cache {
             if !same_json(&served.tools, &fresh.tools) {
