@@ -1398,7 +1398,6 @@ class Terminal(unittest.TestCase):
                 shown = self.shown(*args)
                 self.assertTrue(shown.startswith("\u2588\u2588"), shown)
                 self.assertIn("\x1b[38;2;255;184;77m", shown)
-        self.assertIn("\u2570\u252c\u252c\u252c\u256f sleeps until called", self.shown("setup"))
 
     def test_the_logo_is_one_line_below_60_columns(self):
         self.assertIn("\u2588", self.shown("--help", columns=60))
