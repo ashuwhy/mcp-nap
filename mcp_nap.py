@@ -350,6 +350,10 @@ class Lazy:
             self.subscribed[params.get("uri")] = True
         elif method == "resources/unsubscribe":
             self.subscribed.pop(params.get("uri"), None)
+        elif method == "notifications/cancelled":
+            # The server owes no reply to a cancelled call, so nothing else would clear it.
+            with self.lock:
+                self.in_flight.discard(params.get("requestId"))
         if method == "initialize":
             self.client_init = msg.get("params", {})
             if self.cache is None:
