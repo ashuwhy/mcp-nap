@@ -5,3 +5,4 @@ build/
 .venv/
 .env
 docs/NEXT-SESSION.md
+/target/

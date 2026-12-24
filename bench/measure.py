@@ -8,12 +8,12 @@ server, send initialize, notifications/initialized and tools/list, then resource
 and prompts/list to a server that declares them, then sit idle.
 Each mode runs the same four npx servers, pinned so no run waits on the registry:
 
-    bare     npx -y <server>
-    tool     mcp-nap <name> -- npx -y <server>, from `uv tool install <wheel>` into a temp dir
-    python3  python3 mcp_nap.py <name> -- npx -y <server>
-    uvx      uvx --from <wheel> mcp-nap <name> -- npx -y <server>
+    bare  npx -y <server>
+    tool  mcp-nap <name> -- npx -y <server>, from `uv tool install <wheel>` into a temp dir
+    uvx   uvx --from <wheel> mcp-nap <name> -- npx -y <server>
 
-The wheel is built from this checkout by `uv build`; tool and uvx need uv.
+The wheel is built from this checkout by `uv build`, which needs Rust. With --skip-uv, tool is
+`cargo build --release` instead and uvx is left out.
 
 Memory is RSS summed over the process trees this script started, read from
 `ps -axo pid=,ppid=,rss=` with the wrapper caches already warm, so a wrapped server is
@@ -41,7 +41,7 @@ import threading
 import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-NAP = os.path.join(REPO, "mcp_nap.py")
+NAP = os.path.join(REPO, "target", "release", "mcp-nap")
 
 # The probe is a call that returns at once without side effects: missing required
 # arguments, or closing a browser that was never opened. list_pages would open Chrome.
@@ -193,17 +193,12 @@ def install_tool(wheel, root):
     env = {**os.environ, "UV_TOOL_DIR": os.path.join(root, "tools"),
            "UV_TOOL_BIN_DIR": os.path.join(root, "bin")}
     subprocess.run(["uv", "tool", "install", "-q", wheel], env=env, check=True)
-    python = os.path.join(root, "tools", "mcp-nap", "bin", "python")
-    version = subprocess.run([python, "-c", "import platform; print(platform.python_version())"],
-                             capture_output=True, text=True).stdout.strip()
-    return os.path.join(root, "bin", "mcp-nap"), version
+    return os.path.join(root, "bin", "mcp-nap")
 
 
 def mode_argv(mode, wheel, name, cmd):
     if mode == "bare":
         return cmd
-    if mode == "python3":
-        return [sys.executable, NAP, name, "--"] + cmd
     if mode == "tool":
         return [TOOL_BIN, name, "--"] + cmd
     return ["uvx", "--from", wheel, "mcp-nap", name, "--"] + cmd
@@ -251,7 +246,7 @@ def memory(mode, wheel, env, sessions):
         for conn in conns:
             pids = tree(conn.proc.pid, children)
             total += sum(rss.get(p, 0) for p in pids)
-            if mode in ("python3", "tool"):
+            if mode == "tool":
                 wrapper += rss.get(conn.proc.pid, 0)
             elif mode == "uvx":
                 # uvx either execs mcp-nap or stays as its parent; count both layers.
@@ -289,7 +284,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--sessions", default="1,3,5")
     parser.add_argument("--reps", type=int, default=3)
-    parser.add_argument("--skip-uv", action="store_true", help="bare and python3 only")
+    parser.add_argument("--skip-uv", action="store_true", help="cargo build instead of a wheel, and no uvx")
     opts = parser.parse_args()
     counts = [int(n) for n in opts.sessions.split(",")]
 
@@ -298,18 +293,20 @@ def main():
     env = {**os.environ, **ENV_NOTE, "XDG_CACHE_HOME": cache}
     try:
         wheel = None if opts.skip_uv else build_wheel(os.path.join(tmp, "dist"))
-        modes = ["bare", "python3"]
-        tool_python = None
+        global TOOL_BIN
         if wheel:
-            global TOOL_BIN
-            TOOL_BIN, tool_python = install_tool(wheel, os.path.join(tmp, "uv"))
-            modes = ["bare", "tool", "python3", "uvx"]
+            TOOL_BIN = install_tool(wheel, os.path.join(tmp, "uv"))
+            modes = ["bare", "tool", "uvx"]
+        else:
+            subprocess.run(["cargo", "build", "--release", "--quiet"], cwd=REPO, check=True)
+            TOOL_BIN = NAP
+            modes = ["bare", "tool"]
 
         print("machine: %s %s, %d GB RAM, %s free at start, Python %s, node %s"
               % (platform.system(), platform.machine(), os_ram_gb(), mb(available_mb()),
                  platform.python_version(), node_version()))
-        if tool_python:
-            print("uv %s, uv tool install picked Python %s" % (uv_version(), tool_python))
+        if wheel:
+            print("uv %s" % uv_version())
         print("env: " + " ".join("%s=%s" % kv for kv in ENV_NOTE.items()))
         print()
 
@@ -323,14 +320,14 @@ def main():
         lat = {}
         for name, cmd, tool, args in SERVERS:
             for mode in modes:
-                for cold in ([False, True] if mode == "python3" else [False]):
+                for cold in ([False, True] if mode == "tool" else [False]):
                     runs = [latency(mode, wheel, env, cache, name, cmd, tool, args, cold)
                             for _ in range(opts.reps)]
                     lat[name, mode, cold] = (statistics.median(r[0] for r in runs),
                                              statistics.median(r[1] for r in runs))
             print("timed %s" % name, file=sys.stderr)
         # The cold runs deleted caches; refill them before measuring memory.
-        for conn in open_all("python3", wheel, env, 1):
+        for conn in open_all("tool", wheel, env, 1):
             conn.close()
 
         mem = {}
@@ -373,29 +370,28 @@ def main():
         if mem and not squeezed and compressed_mb() is not None:
             print("- no memory pressure: the compressor grew under 50 MB during every measurement")
         print()
-        print("Delay, median of %d runs (nap = python3 mcp_nap.py; cold = no mcp-nap cache "
-              "yet, asleep = warm cache, server not started):" % opts.reps)
+        print("Delay, median of %d runs (cold = no mcp-nap cache yet, "
+              "asleep = warm cache, server not started):" % opts.reps)
         print()
         head = ["server", "bare start", "nap start cold", "nap start warm"]
         if "uvx" in modes:
-            head += ["uv tool start warm", "uvx start warm"]
+            head += ["uvx start warm"]
         head += ["bare call", "nap call asleep"]
         print("| " + " | ".join(head) + " |")
         print("|---|" + "---|" * (len(head) - 1))
         for name, _, _, _ in SERVERS:
-            row = [name, fmt(lat[name, "bare", False][0]), fmt(lat[name, "python3", True][0]),
-                   fmt(lat[name, "python3", False][0])]
+            row = [name, fmt(lat[name, "bare", False][0]), fmt(lat[name, "tool", True][0]),
+                   fmt(lat[name, "tool", False][0])]
             if "uvx" in modes:
-                row += [fmt(lat[name, "tool", False][0]), fmt(lat[name, "uvx", False][0])]
-            row += [fmt(lat[name, "bare", False][1]), fmt(lat[name, "python3", False][1])]
+                row += [fmt(lat[name, "uvx", False][0])]
+            row += [fmt(lat[name, "bare", False][1]), fmt(lat[name, "tool", False][1])]
             print("| " + " | ".join(row) + " |")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
 def label(mode):
-    return {"bare": "bare", "tool": "mcp-nap (uv tool install)",
-            "python3": "mcp-nap (python3 mcp_nap.py)", "uvx": "mcp-nap (uvx)"}[mode]
+    return {"bare": "bare", "tool": "mcp-nap", "uvx": "mcp-nap (uvx)"}[mode]
 
 
 def mb(value):

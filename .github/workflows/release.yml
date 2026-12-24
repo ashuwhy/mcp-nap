@@ -1,0 +1,113 @@
+# Builds the wheel for every platform. On a version tag it also makes the GitHub release.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [Cargo.toml, Cargo.lock, pyproject.toml, .github/workflows/release.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  wheel:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, manylinux: "2014" }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, manylinux: musllinux_1_2 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, manylinux: "2014" }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, manylinux: musllinux_1_2 }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux || 'auto' }}
+          args: --release --locked --out dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.target }}
+          path: dist
+          if-no-files-found: error
+
+  sdist:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sdist
+          path: dist
+          if-no-files-found: error
+
+  # The wheels as a user gets them: installed, then put through the same tests.
+  installed:
+    needs: wheel
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          # It would install the wheel of an earlier run with the same version number.
+          enable-cache: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: wheel-*
+          merge-multiple: true
+          path: dist
+      - run: uv tool install --no-index --find-links dist mcp-nap
+      - run: |
+          bin="$(uv tool dir --bin)/mcp-nap"
+          [ -f "$bin.exe" ] && bin="$bin.exe"
+          "$bin" --version
+          MCP_NAP="$bin" uv run --no-project --python 3.13 python -m unittest
+      - if: runner.os == 'Linux'
+        run: |
+          # --init reaps what the tests orphan; without it a dead server still has a pid.
+          docker run --init --rm -v "$PWD:/repo:ro" -w /repo python:3.13-alpine sh -c \
+            'pip install -q --root-user-action=ignore --no-index --find-links dist mcp-nap && MCP_NAP=$(which mcp-nap) python -m unittest'
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [installed, sdist]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+          path: dist
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/*
+      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "mcp-nap ${GITHUB_REF_NAME#v}" --generate-notes dist/*
+        env:
+          GH_TOKEN: ${{ github.token }}

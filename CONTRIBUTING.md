@@ -7,10 +7,11 @@ Bug reports, fixes and numbers from your machine are all welcome. For a new feat
 ```bash
 git clone https://github.com/ashuwhy/mcp-nap
 cd mcp-nap
-python3 -m unittest
+cargo test
+cargo build && python3 -m unittest
 ```
 
-There is nothing to install for that. The tests take about 20 seconds, talk to a stand-in server, and give each test its own home folder, so your real config and cache are not touched.
+You need [Rust](https://rustup.rs) and Python 3.9 or newer. The Python tests drive the built program from outside, the way a client does. They take about 20 seconds, talk to a stand-in server, and give each test its own home folder, so your real config and cache are not touched.
 
 To use your checkout as the installed `mcp-nap`:
 
@@ -20,7 +21,7 @@ uv tool install --force --reinstall --refresh .
 
 ## Keep in mind
 
-- `mcp_nap.py` is one file, standard library only, and runs on Python 3.9. Every wrapped server costs one of these processes, so an import that adds memory needs a good reason.
+- `src/proxy.rs` stands in for a server, `src/config.rs` edits the clients' configs, `src/process.rs` starts and ends programs. Every wrapped server costs one of these processes, so a dependency or a buffer that adds memory needs a good reason.
 - A bug fix comes with a test that fails without it.
 - `wrap` edits config files people care about. Anything that touches them needs a backup first and an `unwrap` that gives the same bytes back.
 - CI runs the tests on Linux, macOS and Windows.
