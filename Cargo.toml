@@ -1,6 +1,6 @@
 [package]
 name = "mcp-nap"
-version = "0.2.4"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Keeps stdio MCP servers asleep until a tool is called, so Claude Code, Cursor and VS Code stop holding idle copies."
