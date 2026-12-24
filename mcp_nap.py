@@ -579,7 +579,7 @@ def own_command():
     if script.endswith(".py"):
         return [sys.executable, script]
     # A script inside uv's cache is gone after the next `uv cache clean`; go through uvx.
-    if os.sep + "uv" + os.sep in script and "archive-v" in script:
+    if os.sep + "archive-v" in script:
         return [on_path("uvx") or "uvx", "mcp-nap"]
     return [script]
 
