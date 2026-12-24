@@ -3,10 +3,12 @@
 //!     mcp-nap <name> [--idle SECONDS] [--reauth ARG] -- <command> [args...]
 //!
 //! proxy.rs is that stand-in, config.rs edits the clients' configs to run through it, process.rs
-//! starts and ends programs for both, and doctor.rs lists the servers running now.
+//! starts and ends programs for both, and doctor.rs lists the servers running now. look.rs is
+//! what a person at a terminal sees on top of the text.
 
 mod config;
 mod doctor;
+mod look;
 mod process;
 mod proxy;
 
@@ -43,6 +45,7 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
         return Ok(());
     }
     if asks_help(args.first()) || is_command && asks_help(args.get(1)) {
+        look::logo();
         config::say(USAGE);
         return Ok(());
     }

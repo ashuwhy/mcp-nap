@@ -1335,6 +1335,96 @@ class Setup(unittest.TestCase):
         self.assertIn(os.path.join(".cursor", "mcp.json"), shown)
 
 
+@unittest.skipIf(os.name == "nt", "no pty on Windows")
+class Terminal(unittest.TestCase):
+    """What a person at a terminal sees, and that nobody else gets any of it."""
+
+    def setUp(self):
+        tmp, env = home_with_claude()
+        self.addCleanup(tmp.cleanup)
+        self.home = tmp.name
+        self.env = {**env, "TERM": "xterm-256color", "COLORTERM": "truecolor"}
+        self.env.pop("NO_COLOR", None)
+        with open(os.path.join(self.home, ".claude.json"), "w") as f:
+            json.dump({"mcpServers": {
+                "files": {"command": "npx", "args": ["-y", "@scope/files"]},
+                "remote": {"type": "http", "url": "https://mcp.example.com/mcp"}}}, f)
+        self.plan = (
+            "Claude Code  %s/.claude.json\n"
+            "  files   sleeps until called, and again after 10 quiet minutes\n"
+            "  remote  left alone: http server\n"
+            "\n"
+            "Nothing changed yet. To go ahead: mcp-nap setup --yes\n" % self.home)
+
+    def shown(self, *args, columns=80, **env):
+        import fcntl
+        import pty
+        import struct
+        import termios
+        ours, theirs = pty.openpty()
+        fcntl.ioctl(theirs, termios.TIOCSWINSZ, struct.pack("HHHH", 24, columns, 0, 0))
+        proc = subprocess.Popen([NAP, *args], env={**self.env, **env}, stdin=subprocess.DEVNULL,
+                                stdout=theirs, stderr=theirs)
+        os.close(theirs)
+        seen = b""
+        while True:
+            try:
+                chunk = os.read(ours, 65536)
+            except OSError:  # Linux says EIO, not end of file, once the program is gone.
+                break
+            if not chunk:
+                break
+            seen += chunk
+        os.close(ours)
+        self.assertEqual(proc.wait(30), 0, seen)
+        return seen.decode().replace("\r\n", "\n")
+
+    def test_a_pipe_gets_the_plain_text_byte_for_byte(self):
+        def piped(*args):
+            return subprocess.run([NAP, *args], env=self.env, stdin=subprocess.DEVNULL,
+                                  capture_output=True, timeout=30).stdout
+        self.assertEqual(piped("setup"), self.plan.encode())
+        self.assertTrue(piped("--help").startswith(b"usage: mcp-nap setup"))
+        self.assertTrue(piped("--help").isascii())
+        self.assertNotIn(b"\x1b", piped("--help"))
+        subprocess.run([NAP, "setup", "--yes"], env=self.env, capture_output=True, timeout=60)
+        self.assertEqual(piped("setup", "--undo").decode(), self.plan.replace(
+            "sleeps until called, and again after 10 quiet minutes", "back to its own command"
+        ).replace("mcp-nap setup --yes", "mcp-nap setup --undo --yes"))
+
+    def test_setup_and_help_open_with_the_logo(self):
+        for args in (["setup"], ["setup", "--undo"], ["--help"]):
+            with self.subTest(args=args):
+                shown = self.shown(*args)
+                self.assertTrue(shown.startswith("\u2588\u2588"), shown)
+                self.assertIn("\x1b[38;2;255;184;77m", shown)
+        self.assertIn("\u2570\u252c\u252c\u252c\u256f sleeps until called", self.shown("setup"))
+
+    def test_the_logo_is_one_line_below_60_columns(self):
+        self.assertIn("\u2588", self.shown("--help", columns=60))
+        # 0 is a terminal that does not know its size.
+        for columns in (59, 0):
+            shown = self.shown("--help", columns=columns)
+            self.assertNotIn("\u2588", shown)
+            self.assertRegex(shown, r"^mcp \S+ nap\n\nusage: ")
+
+    def test_colours_follow_the_terminal(self):
+        for colorterm in ("", "yes"):
+            shown = self.shown("setup", COLORTERM=colorterm)
+            self.assertIn("\x1b[38;5;215m", shown)
+            self.assertNotIn("38;2;", shown)
+        self.assertIn("\x1b[38;2;", self.shown("setup", NO_COLOR=""))
+        plain = self.shown("setup", NO_COLOR="1")
+        self.assertNotIn("\x1b", plain)
+        self.assertIn("\u2588", plain)
+        self.assertEqual(self.shown("setup", TERM="dumb"), self.plan)
+
+    def test_version_and_the_proxy_stay_plain_at_a_terminal(self):
+        self.assertRegex(self.shown("--version"), r"^mcp-nap [\d.]+\n$")
+        for name in ("files", "setup"):
+            self.assertEqual(self.shown(name, "--", sys.executable, "-c", "pass"), "")
+
+
 class CursorWrap(unittest.TestCase):
     setUp = WrapUnwrap.setUp
     nap = WrapUnwrap.nap
