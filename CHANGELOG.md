@@ -1,0 +1,42 @@
+# Changelog
+
+## Unreleased
+
+## 0.3.0 - 2026-12-24
+
+- mcp-nap is now a native program. A sleeping server costs about 2 MB instead of 22, and Python is no longer needed to run it.
+- New `setup` command wraps the servers of Claude Code, Cursor and VS Code in one go. It shows the changes and asks first. `setup --undo` puts them back.
+- `wrap` and `unwrap` take `--dry-run`.
+- Browser servers stay on after their first call.
+- Stopping a server now stops everything it started.
+- A cancelled call no longer keeps its server awake for good.
+- Tool lists that come in several pages arrive whole, and a list that fails once no longer replaces the cached one.
+- A server that refuses to start says why.
+- Text cut off inside an emoji no longer loses a message or stops `wrap`.
+- A mistyped option gets a one-line error.
+- Installing with a custom `UV_CACHE_DIR` no longer saves a path that uv later deletes.
+- Wheels for macOS, Linux (glibc and musl) and Windows, on x86-64 and arm64.
+
+## 0.2.4 - 2026-12-23
+
+- Stopping an idle server, or logging in again, no longer fails calls meant for the server that replaces it.
+
+## 0.2.3 - 2026-12-23
+
+- Windows: a server's log is appended to, not written over at each start.
+- A call that wakes a server which then dies at startup gets one error reply, not two.
+
+## 0.2.2 - 2026-12-23
+
+- A server's stderr goes to `~/.cache/mcp-nap/<name>.log`. Some clients close their end of the pipe, which killed node servers in the middle of a call.
+- When a server exits, the error ends with the last lines it logged.
+- A server no longer dies when mcp-nap is started in a folder that has been removed.
+
+## 0.2.0 - 2026-11-13
+
+First release.
+
+- Answers a client's startup requests from a cache, starts the server on the first call and stops it after 10 idle minutes. `--idle` changes that.
+- `wrap` and `unwrap` for Claude Code, Cursor and VS Code, with a backup before each change.
+- `--reauth` runs a server's login again when its token expires.
+- Runs on macOS, Linux and Windows.
