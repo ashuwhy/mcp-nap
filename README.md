@@ -11,9 +11,7 @@ Your MCP servers sleep until you call a tool.
 [![tests](https://github.com/ashuwhy/mcp-nap/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/ashuwhy/mcp-nap/actions/workflows/test.yml)
 [![MIT license](https://img.shields.io/pypi/l/mcp-nap)](https://github.com/ashuwhy/mcp-nap/blob/main/LICENSE)
 
-<img src="https://raw.githubusercontent.com/ashuwhy/mcp-nap/main/assets/demo.webp" alt="Six MCP servers all running. mcp-nap sweeps across and puts them to sleep, then wakes only the one being used. Five sessions of four servers go from 3836 MB to 447 MB." width="800">
-
-<sub>Filmed with 0.2. Since 0.3 those five sessions hold 42 MB.</sub>
+<img src="https://raw.githubusercontent.com/ashuwhy/mcp-nap/main/assets/demo.webp" alt="Six MCP servers all running. mcp-nap sweeps across and puts them to sleep, then wakes only the one being used. Five sessions of four servers go from 3984 MB to 42 MB." width="800">
 
 Claude Code, Cursor and VS Code each start their own copies of every stdio MCP server long before anything calls one, and keep them running. mcp-nap stands in for each server, answers the client's startup requests from a cache, and starts the real server only when one of its tools is called. After 10 quiet minutes it stops it again.
 
