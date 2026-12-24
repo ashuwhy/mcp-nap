@@ -197,10 +197,21 @@ fn npx_packages(line: &str) -> Option<String> {
     let (before, after) = line.split_once("_npx/").or_else(|| line.split_once("_npx\\"))?;
     let folder = after.split(['/', '\\']).next()?;
     let start = before.rfind(" /").max(before.rfind('"')).map_or(0, |at| at + 1);
-    let noted = fs::read_to_string(format!("{}_npx/{folder}/package.json", &before[start..])).ok()?;
+    let cache = &before[start..];
+    if !on_a_local_disk(cache) {
+        return None;
+    }
+    let noted = fs::read_to_string(format!("{cache}_npx/{folder}/package.json")).ok()?;
     let noted: Value = serde_json::from_str(&noted).ok()?;
     let packages = noted.get("_npx")?.get("packages")?.as_array()?;
     Some(packages.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "))
+}
+
+/// Any program can put a path on its command line. Opening \\host\share would make Windows log in
+/// to that host.
+fn on_a_local_disk(path: &str) -> bool {
+    let shared = path.len() > 1 && path.chars().take(2).all(|c| matches!(c, '/' | '\\'));
+    Path::new(path).is_absolute() && !shared
 }
 
 fn configured() -> (Vec<Section>, Vec<Server>) {
@@ -757,6 +768,14 @@ mod tests {
         assert_eq!(noted[1].as_deref(), Some("@playwright/mcp@latest"));
         assert_eq!(npx_packages("node /gone/_npx/ab12/node_modules/.bin/x"), None);
         assert_eq!(npx_packages("node _npx/"), None);
+    }
+
+    #[test]
+    fn a_path_from_a_command_line_is_opened_on_a_local_disk_only() {
+        for path in ["\\\\host\\share\\", "//host/share/", "/\\host\\share\\", "\\\\?\\UNC\\host\\share\\", "npm/", ""] {
+            assert!(!on_a_local_disk(path), "{path}");
+        }
+        assert!(on_a_local_disk(if cfg!(windows) { "C:\\npm\\" } else { "/home/me/.npm/" }));
     }
 
     #[test]
