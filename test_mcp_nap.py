@@ -487,6 +487,75 @@ class IdleStop(unittest.TestCase):
     def test_idle_zero_never_stops_the_server(self):
         self.assertEqual(self.starts_after_two_calls_apart("0"), 1)
 
+# npx as mcp-nap sees it: a launcher that waits for the real server, here one that takes no
+# notice of its stdin closing or of SIGTERM.
+LAUNCHER = r"""
+import os, subprocess, sys
+sys.exit(subprocess.call([sys.executable, os.path.join(os.path.dirname(__file__), "deaf.py")]))
+"""
+DEAF = r"""
+import json, os, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+with open(os.path.join(os.path.dirname(__file__), "pid"), "w") as f:
+    f.write(str(os.getpid()))
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    result = {"initialize": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                             "serverInfo": {"name": "deaf", "version": "0"}},
+              "tools/list": {"tools": []}}[msg["method"]]
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+time.sleep(60)
+"""
+
+
+@unittest.skipIf(sys.platform == "win32", "os.kill(pid, 0) ends the process on Windows")
+class ServerBehindALauncher(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = tmp.name
+        for name, code in (("launcher.py", LAUNCHER), ("deaf.py", DEAF)):
+            with open(os.path.join(self.home, name), "w") as f:
+                f.write(code)
+
+    def open(self, opts=()):
+        session = Session(self.home, [sys.executable, os.path.join(self.home, "launcher.py")], opts)
+        self.addCleanup(session.close)
+        with open(os.path.join(self.home, "pid")) as f:
+            self.pid = int(f.read())
+        return session
+
+    def assert_server_ends(self, within):
+        deadline = time.monotonic() + within
+        while time.monotonic() < deadline:
+            try:
+                os.kill(self.pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.1)
+        os.kill(self.pid, 9)
+        self.fail("the server behind the launcher is still running")
+
+    def test_idle_stop_ends_it(self):
+        self.open(["--idle", "1"])
+        self.assert_server_ends(within=15)
+
+    def test_closing_the_session_ends_it(self):
+        self.open().proc.stdin.close()
+        self.assert_server_ends(within=5)
+
+    def test_terminating_the_wrapper_ends_it(self):
+        self.open().proc.terminate()
+        self.assert_server_ends(within=5)
+
+    def test_closing_the_session_during_an_idle_stop_ends_it(self):
+        session = self.open(["--idle", "1"])
+        time.sleep(3)
+        session.proc.stdin.close()
+        self.assert_server_ends(within=4)
+
 
 class DeadServer(unittest.TestCase):
     def test_server_that_exits_at_startup_gets_an_error_reply(self):
