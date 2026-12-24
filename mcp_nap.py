@@ -669,20 +669,28 @@ def replace_file(path, text, mode):
         raise
 
 
+def option(argv, flag):
+    """Takes flag and its value out of argv."""
+    if flag not in argv:
+        return None
+    at = argv.index(flag)
+    if at + 1 == len(argv):
+        sys.exit("mcp-nap: %s needs a value" % flag)
+    value = argv[at + 1]
+    del argv[at:at + 2]
+    if flag == "--idle" and not value.isdecimal():
+        sys.exit("mcp-nap: --idle takes a number of seconds, not " + value)
+    return value
+
+
 def rewrite(command, argv):
-    idle = None
-    if "--idle" in argv:
-        at = argv.index("--idle")
-        idle = argv[at + 1]
-        int(idle)
-        argv = argv[:at] + argv[at + 2:]
-    client = None
-    if "--client" in argv:
-        at = argv.index("--client")
-        client = argv[at + 1]
-        argv = argv[:at] + argv[at + 2:]
-        if client not in CLIENTS:
-            sys.exit("mcp-nap: --client takes " + ", ".join(CLIENTS))
+    idle = option(argv, "--idle")
+    client = option(argv, "--client")
+    if client and client not in CLIENTS:
+        sys.exit("mcp-nap: --client takes " + " or ".join(CLIENTS))
+    unknown = [arg for arg in argv if arg.startswith("-")]
+    if unknown:
+        sys.exit("mcp-nap: %s has no option %s" % (command, unknown[0]))
     key = "mcpServers"
     if client:
         path = os.path.expanduser(CLIENTS[client][0])
@@ -701,8 +709,11 @@ def rewrite(command, argv):
         servers = config.get(key, {})
     else:
         path = config_path()
-        with open(path, encoding="utf-8") as f:
-            servers = json.load(f).get("mcpServers", {})
+        try:
+            with open(path, encoding="utf-8") as f:
+                servers = json.load(f).get("mcpServers", {})
+        except FileNotFoundError:
+            sys.exit("mcp-nap: no Claude Code config at " + path)
     missing = [name for name in argv if name not in servers]
     if missing:
         where = "user-scoped MCP server" if client is None else "MCP server in " + path
@@ -782,7 +793,8 @@ def main(argv=None):
     if argv[:1] == ["--version"]:
         print("mcp-nap", __version__)
         return
-    if argv[:1] in (["--help"], ["-h"]):
+    if argv[:1] in (["--help"], ["-h"]) or (
+            argv[:1] in (["wrap"], ["unwrap"]) and {"--help", "-h"} & set(argv[1:2])):
         print(USAGE)
         return
     if argv[:1] in (["wrap"], ["unwrap"]) and "--" not in argv:
@@ -792,12 +804,8 @@ def main(argv=None):
         sys.exit(USAGE)
     split = argv.index("--")
     opts, cmd = argv[:split], argv[split + 1:]
-    idle = 600
-    if "--idle" in opts:
-        idle = int(opts[opts.index("--idle") + 1])
-    reauth = None
-    if "--reauth" in opts:
-        reauth = opts[opts.index("--reauth") + 1]
+    idle = int(option(opts, "--idle") or 600)
+    reauth = option(opts, "--reauth")
     Lazy(opts[0], cmd, idle, reauth).run()
 
 
