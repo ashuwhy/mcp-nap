@@ -11,7 +11,7 @@ use serde_json::ser::{PrettyFormatter, Serializer};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
-use crate::look::{self, Eye};
+use crate::look;
 use crate::process::{find, home, on_path};
 use crate::{option, seconds};
 
@@ -648,7 +648,6 @@ pub fn setup(args: Vec<String>) -> Result<(), String> {
 fn show(choice: &Choice, undo: bool) -> bool {
     let names = choice.changed.iter().map(|(name, _)| name).chain(choice.left.iter().map(|(name, _)| name));
     let width = names.map(|name| name.chars().count()).max().unwrap_or(0);
-    let eye = look::mark(if undo { Eye::Bare } else { Eye::Asleep });
     for (name, _) in &choice.changed {
         let fate = if undo {
             "back to its own command"
@@ -657,7 +656,7 @@ fn show(choice: &Choice, undo: bool) -> bool {
         } else {
             "sleeps until called, and again after 10 quiet minutes"
         };
-        say(&format!("  {name:width$}  {eye}{fate}"));
+        say(&format!("  {name:width$}  {fate}"));
     }
     for (name, why) in &choice.left {
         say(&look::dim(&format!("  {name:width$}  left alone: {why}")));

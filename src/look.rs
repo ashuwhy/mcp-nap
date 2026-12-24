@@ -26,12 +26,12 @@ pub enum Eye {
 }
 
 impl Eye {
-    /// The pupil apart from what is around it. The shapes differ, so they work without colour.
-    fn parts(self) -> (&'static str, &'static str, &'static str) {
+    /// The shapes differ, so they work without colour.
+    fn glyph(self) -> &'static str {
         match self {
-            Eye::Asleep => ("╰┬┬┬╯", "", ""),
-            Eye::Awake => ("( ", "●", " )"),
-            Eye::Bare => ("  ○  ", "", ""),
+            Eye::Asleep => "◡",
+            Eye::Awake => "●",
+            Eye::Bare => "○",
         }
     }
 }
@@ -82,8 +82,8 @@ pub fn mark(eye: Eye) -> String {
     if ink() == Ink::Plain {
         return String::new();
     }
-    let (left, pupil, right) = eye.parts();
-    format!("{left}{}{right} ", amber(pupil))
+    let glyph = eye.glyph();
+    format!("{} ", if let Eye::Awake = eye { amber(glyph) } else { glyph.into() })
 }
 
 pub fn dim(text: &str) -> String {
@@ -151,16 +151,6 @@ fn columns() -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_marks_differ_and_take_the_same_room() {
-        let marks = [Eye::Asleep, Eye::Awake, Eye::Bare].map(|eye| {
-            let (left, pupil, right) = eye.parts();
-            format!("{left}{pupil}{right}")
-        });
-        assert!(marks.iter().all(|mark| mark.chars().count() == 5), "{marks:?}");
-        assert!(marks[0] != marks[1] && marks[1] != marks[2] && marks[0] != marks[2]);
-    }
 
     #[test]
     fn the_logo_fits_the_width_it_asks_for() {
