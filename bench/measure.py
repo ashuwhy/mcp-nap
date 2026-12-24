@@ -263,7 +263,7 @@ def memory(mode, wheel, env, sessions):
 def latency(mode, wheel, env, cache, name, cmd, tool, args, cold):
     """Seconds to the tool list, and to the reply of the first tool call."""
     if cold:
-        for path in glob.glob(os.path.join(cache, "mcp-nap", name + ".json")):
+        for path in glob.glob(os.path.join(cache, "mcp-nap", name + "-*.json")):
             os.remove(path)
     conn = Conn(mode_argv(mode, wheel, name, cmd), env)
     try:
