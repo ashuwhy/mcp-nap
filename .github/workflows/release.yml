@@ -86,9 +86,10 @@ jobs:
           MCP_NAP="$bin" uv run --no-project --python 3.13 python -m unittest
       - if: runner.os == 'Linux'
         run: |
-          # --init reaps what the tests orphan; without it a dead server still has a pid.
+          # --init reaps what the tests orphan; without it a dead server still has a pid. bash
+          # stands in for a client in the doctor tests.
           docker run --init --rm -v "$PWD:/repo:ro" -w /repo python:3.13-alpine sh -c \
-            'pip install -q --root-user-action=ignore --no-index --find-links dist mcp-nap && MCP_NAP=$(which mcp-nap) python -m unittest'
+            'apk add -q bash && pip install -q --root-user-action=ignore --no-index --find-links dist mcp-nap && MCP_NAP=$(which mcp-nap) python -m unittest'
 
   pypi:
     if: github.ref_type == 'tag'
@@ -107,6 +108,9 @@ jobs:
           merge-multiple: true
           path: dist
       - uses: pypa/gh-action-pypi-publish@v1.14.3
+        with:
+          # So that a run which failed halfway through the files can be run again.
+          skip-existing: true
 
   # After PyPI, so there is no release of a version that uvx cannot install.
   release:
