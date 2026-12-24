@@ -25,7 +25,8 @@ LIST_CHANGED = "notifications/tools/list_changed"
 # resources and prompts, and the server then declares both, with subscribe, plus logging
 # and completions. Each start appends a line to starts.log beside it and its pid, then every
 # request it gets, to received.log; neither file is in the command, so neither expires the
-# cache. Like a node server it speaks raw UTF-8 whatever the locale.
+# cache. Like a node server it speaks raw UTF-8 whatever the locale. A call to
+# "nobody" never gets a reply.
 STAND_IN = r"""
 import json, os, sys
 sys.stdin.reconfigure(encoding="utf-8")
@@ -61,6 +62,8 @@ for line in sys.stdin:
         result = {}
     elif msg["method"] == "completion/complete":
         result = {"completion": {"values": ["from-server"], "hasMore": False}}
+    elif msg["params"]["arguments"]["to"] == "nobody":
+        continue
     else:
         result = {"content": [{"type": "text", "text": "called " + msg["params"]["arguments"]["to"]}]}
     print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}, ensure_ascii=False),
@@ -486,6 +489,19 @@ class IdleStop(unittest.TestCase):
 
     def test_idle_zero_never_stops_the_server(self):
         self.assertEqual(self.starts_after_two_calls_apart("0"), 1)
+
+    def test_cancelled_call_does_not_keep_the_server_awake(self):
+        session = Session(self.home, self.cmd, ["--idle", "1"])
+        self.addCleanup(session.close)
+        session.send({"jsonrpc": "2.0", "id": "slow", "method": "tools/call",
+                      "params": {"name": "createDraft", "arguments": {"to": "nobody"}}})
+        session.send({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                      "params": {"requestId": "slow"}})
+        time.sleep(3.5)
+        session.call("createDraft")
+        with open(os.path.join(self.home, "starts.log")) as log:
+            self.assertEqual(len(log.readlines()), 2)
+
 
 # npx as mcp-nap sees it: a launcher that waits for the real server, here one that takes no
 # notice of its stdin closing or of SIGTERM.
