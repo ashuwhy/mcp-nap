@@ -146,6 +146,32 @@ impl Proc {
     }
 }
 
+/// Cuts a program loose from this one, so that it goes on when Claude Code ends a hook. Claude
+/// Code 2.1.358 ends the hook's group and every descendant it finds by parent id, so the program
+/// gets a session of its own and a parent that is gone, and its exit status with that.
+#[cfg(unix)]
+pub fn cut_loose(command: &mut Command) -> &mut Command {
+    let orphan = || unsafe {
+        if libc::setsid() == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        match libc::fork() {
+            -1 => Err(io::Error::last_os_error()),
+            0 => Ok(()),
+            _ => libc::_exit(0),
+        }
+    };
+    unsafe { std::os::unix::process::CommandExt::pre_exec(command, orphan) }
+}
+
+#[cfg(windows)]
+pub fn cut_loose(command: &mut Command) -> &mut Command {
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
+    // Not DETACHED_PROCESS: claude.cmd would then open a console window of its own.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::os::windows::process::CommandExt::creation_flags(command, CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+}
+
 pub fn on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     find(name, &path, pathext().as_deref())

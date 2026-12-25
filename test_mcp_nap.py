@@ -10,7 +10,9 @@ Each test gets its own HOME and no XDG_CACHE_HOME, so the real cache is never to
 import json
 import os
 import queue
+import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1265,8 +1267,9 @@ class Help(unittest.TestCase):
 
 # Writes ~/.claude.json the way Claude Code 2.1.322 does: remove then add-json moves the
 # entry to the end, the JSON is stored as given in UTF-8, 2-space indent, no trailing newline.
+# As 2.1.358 does, add-json refuses some entries that remove takes out without complaint.
 FAKE_CLAUDE = r"""#!%s
-import json, os, sys
+import json, os, re, sys
 home = os.environ.get("CLAUDE_CONFIG_DIR") or os.environ["HOME"]
 path = os.path.join(home, ".claude.json")
 with open(os.path.join(os.environ["HOME"], "claude-calls.log"), "a") as log:
@@ -1283,7 +1286,12 @@ if args[1] == "remove":
 elif args[1] == "add-json":
     if args[4] in servers:
         sys.exit("MCP server %%s already exists in user config" %% args[4])
-    servers[args[4]] = json.loads(args[5])
+    entry = json.loads(args[5])
+    if not re.fullmatch("[A-Za-z0-9_-]+", args[4]):
+        sys.exit("Invalid name " + args[4])
+    if not all(isinstance(value, str) for value in entry.get("env", {}).values()):
+        sys.exit("Invalid configuration: env values must be strings")
+    servers[args[4]] = entry
 else:
     sys.exit("unknown command")
 with open(path, "w", encoding="utf-8") as f:
@@ -1788,12 +1796,945 @@ class Remind(unittest.TestCase):
         self.assertEqual(self.remind(), "")
 
 
+def until(found, what, seconds=30):
+    """Polls until found() is true, and returns what it returned."""
+    deadline = time.monotonic() + seconds
+    while True:
+        value = found()
+        if value:
+            return value
+        if time.monotonic() > deadline:
+            raise AssertionError("timed out waiting for " + what)
+        time.sleep(0.01)
+
+
+class WrapNew(unittest.TestCase):
+    """mcp-nap wrap-new, as Claude Code's SessionStart hook runs it."""
+
+    write_config = WrapUnwrap.write_config
+    servers = WrapUnwrap.servers
+    nap = WrapUnwrap.nap
+    claude_calls = WrapUnwrap.claude_calls
+    backups = WrapUnwrap.backups
+    add = Remind.add
+    wrap = Remind.wrap
+
+    OLD = {"type": "stdio", "command": "npx", "args": ["-y", "old"]}
+    NOTES = {"type": "stdio", "command": "npx", "args": ["-y", "notes", "--key=sk-live-1"],
+             "env": {"TOKEN": "tok-secret-2"}}
+
+    def setUp(self):
+        WrapUnwrap.setUp(self)
+        self.env.pop("XDG_CACHE_HOME", None)
+
+    def wrapped_once(self):
+        """A config that wrap has been over, so a server added now counts as new."""
+        self.write_config({"old": self.OLD})
+        self.wrap()
+
+    def wrap_new(self):
+        return subprocess.run([NAP, "wrap-new"], env=self.env, input='{"source": "startup"}',
+                              capture_output=True, encoding="utf-8", timeout=60)
+
+    def message(self):
+        """The systemMessage of a run that had something to say, or None for a silent one."""
+        run = self.wrap_new()
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+        if not run.stdout:
+            return None
+        [line] = run.stdout.splitlines()
+        said = json.loads(line)
+        self.assertEqual(list(said), ["systemMessage"])
+        return said["systemMessage"]
+
+    def tree(self):
+        found = {}
+        for folder, _, files in os.walk(self.home):
+            for name in files:
+                path = os.path.join(folder, name)
+                with open(path, "rb") as f:
+                    text = f.read()
+                # An empty lock file is not a change to anything of the user's.
+                if not (name.startswith("edit-") and name.endswith(".lock") and not text):
+                    found[path] = text
+        return found
+
+    def assert_silent_and_writes_nothing(self):
+        before = self.tree()
+        self.assertIsNone(self.message())
+        self.assertEqual(self.tree(), before)
+
+    def assert_napping(self, entry, name, original):
+        """entry is original run through mcp-nap, never stopped once it has started."""
+        self.assertEqual(os.path.basename(entry["command"]).split(".")[0], "mcp-nap", entry)
+        self.assertEqual(entry, {**original, "command": entry["command"],
+                                 "args": [name, "--idle", "0", "--", original["command"],
+                                          *original.get("args", [])]})
+
+    def test_it_takes_no_arguments(self):
+        run = self.nap("wrap-new", "now")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertEqual((run.stdout, run.stderr),
+                         ("", "mcp-nap: wrap-new takes no arguments, not now\n"))
+
+    def test_help_shows_the_command_and_the_setup_flag(self):
+        usage = self.nap("--help").stdout
+        self.assertIn("mcp-nap setup [--wrap-new | --remind | --undo] [--yes]", usage)
+        self.assertRegex(usage, r"(?m)^ +mcp-nap wrap-new$")
+        asked = self.nap("wrap-new", "--help")
+        self.assertEqual((asked.returncode, asked.stdout), (0, usage))
+
+    def test_a_new_server_is_wrapped_never_to_stop_and_one_json_line_says_so(self):
+        self.wrapped_once()
+        old = self.servers()["old"]
+        self.add(notes=self.NOTES)
+        self.assertEqual(self.message(),
+                         "mcp-nap: 1 new server now sleeps until it is called (notes), from the "
+                         "next session on. To undo: mcp-nap unwrap notes")
+        self.assert_napping(self.servers()["notes"], "notes", self.NOTES)
+        self.assertEqual(self.servers()["old"], old)
+        self.assertEqual(len(self.backups()), 2)
+        self.assertEqual(self.nap("unwrap", "notes").returncode, 0)
+        self.assertEqual(self.servers()["notes"], self.NOTES)
+
+    def test_two_new_servers_are_named_together_in_one_run_of_wrap(self):
+        self.wrapped_once()
+        self.add(a={"command": "a-mcp"}, b={"command": "b-mcp", "args": ["-v"]})
+        self.assertEqual(self.message(),
+                         "mcp-nap: 2 new servers now sleep until they are called (a, b), from the "
+                         "next session on. To undo: mcp-nap unwrap a b")
+        self.assert_napping(self.servers()["a"], "a", {"command": "a-mcp"})
+        self.assert_napping(self.servers()["b"], "b", {"command": "b-mcp", "args": ["-v"]})
+        self.assertEqual(len(self.backups()), 2)
+
+    def test_the_second_run_has_nothing_to_say_and_writes_nothing(self):
+        self.wrapped_once()
+        self.add(notes=self.NOTES)
+        self.assertIsNotNone(self.message())
+        calls = self.claude_calls()
+        self.assert_silent_and_writes_nothing()
+        self.assertEqual(self.claude_calls(), calls)
+
+    def test_nothing_new_is_silent_and_writes_nothing(self):
+        self.wrapped_once()
+        calls = self.claude_calls()
+        self.assert_silent_and_writes_nothing()
+        self.add(remote={"type": "http", "url": "https://mcp.example.com/mcp"})
+        self.assert_silent_and_writes_nothing()
+        self.assertEqual(self.claude_calls(), calls)
+
+    def test_before_the_first_wrap_nothing_counts_as_new(self):
+        self.assert_silent_and_writes_nothing()  # no config at all
+        self.write_config({"notes": self.NOTES})
+        self.assert_silent_and_writes_nothing()
+        with open(self.config, "w") as f:
+            f.write("{")
+        self.assert_silent_and_writes_nothing()
+        self.assertEqual(self.claude_calls(), [])
+
+    def test_a_server_left_bare_on_purpose_stays_bare(self):
+        self.write_config({"old": self.OLD, "bare": {"command": "bare-mcp"}})
+        self.wrap("old")
+        self.assert_silent_and_writes_nothing()
+        self.add(notes=self.NOTES)
+        self.assertIn("(notes)", self.message())
+        self.assertEqual(self.servers()["bare"], {"command": "bare-mcp"})
+
+    def test_an_unwrapped_server_stays_unwrapped(self):
+        self.write_config({"old": self.OLD, "notes": self.NOTES})
+        self.wrap()
+        self.assertEqual(self.nap("unwrap", "notes").returncode, 0)
+        self.assert_silent_and_writes_nothing()
+        self.assertEqual(self.nap("unwrap").returncode, 0)
+        self.assert_silent_and_writes_nothing()
+        self.assertEqual(self.servers(), {"old": self.OLD, "notes": self.NOTES})
+
+    def client_config(self, client, servers=None):
+        if client == "cursor":
+            path = os.path.join(self.home, ".cursor", "mcp.json")
+        elif sys.platform == "darwin":
+            path = os.path.join(self.home, "Library", "Application Support", "Code", "User",
+                                "mcp.json")
+        elif os.name == "nt":
+            path = os.path.join(self.env["APPDATA"], "Code", "User", "mcp.json")
+        else:
+            path = os.path.join(self.home, ".config", "Code", "User", "mcp.json")
+        key = "mcpServers" if client == "cursor" else "servers"
+        if servers is None:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)[key]
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(json.dumps({key: servers}, indent=2))
+        return path
+
+    def wrapped_client_with_new(self, client, **new):
+        self.client_config(client, {"old": self.OLD})
+        self.assertEqual(self.nap("wrap", "--client", client).returncode, 0)
+        self.client_config(client, {**self.client_config(client), **new})
+
+    CURSOR_SAID = ("mcp-nap: 1 new Cursor server now sleeps until it is called (%s), once Cursor "
+                   "restarts. To undo: mcp-nap unwrap %s --client cursor")
+
+    def test_a_name_a_shell_could_act_on_is_never_put_in_the_undo_command(self):
+        self.wrapped_client_with_new("cursor")
+        for name in ("my notes", "x;rm", "$(boom)", "a&b", "n\u00f6tes"):
+            with self.subTest(name):
+                self.client_config("cursor", {**self.client_config("cursor"),
+                                              name: {"command": "notes-mcp"}})
+                self.assertEqual(self.message(), self.CURSOR_SAID % (name, "NAME"))
+                self.assert_napping(self.client_config("cursor")[name], name,
+                                    {"command": "notes-mcp"})
+
+    def test_one_odd_name_among_plain_ones_hides_them_all_from_the_undo_command(self):
+        self.wrapped_client_with_new("cursor", **{"plain": {"command": "a-mcp"},
+                                                  "not plain": {"command": "b-mcp"}})
+        self.assertEqual(self.message(),
+                         "mcp-nap: 2 new Cursor servers now sleep until they are called (plain, "
+                         "not plain), once Cursor restarts. To undo: mcp-nap unwrap NAME "
+                         "--client cursor")
+
+    def test_dots_dashes_and_underscores_are_plain_enough_to_paste(self):
+        self.wrapped_client_with_new("cursor", **{"A_b.c-9": {"command": "a-mcp"}})
+        self.assertEqual(self.message(), self.CURSOR_SAID % ("A_b.c-9", "A_b.c-9"))
+
+    def test_a_control_character_in_a_name_is_not_printed(self):
+        self.wrapped_client_with_new("cursor", **{"a\x1b[2Jb": {"command": "a-mcp"}})
+        self.assertEqual(self.message(), self.CURSOR_SAID % ("a?[2Jb", "NAME"))
+
+    REFUSED = {"a.b": {"type": "stdio", "command": "dot-mcp", "args": ["-v"]},
+               "my notes": {"command": "notes-mcp"},
+               "ported": {"command": "port-mcp", "env": {"PORT": 3000}}}
+
+    def left_alone(self, name):
+        return "left %s alone: `claude mcp add-json` would not take it back" % name
+
+    def test_a_claude_server_that_could_not_be_added_back_is_left_alone_when_named(self):
+        self.write_config(self.REFUSED)
+        with open(self.config, "rb") as f:
+            before = f.read()
+        for name in self.REFUSED:
+            with self.subTest(name):
+                run = self.nap("wrap", name)
+                self.assertEqual((run.returncode, run.stderr), (0, ""))
+                self.assertEqual(run.stdout.splitlines(), [self.left_alone(name), "nothing to wrap"])
+                with open(self.config, "rb") as f:
+                    self.assertEqual(f.read(), before)
+        self.assertEqual((self.claude_calls(), self.backups()), ([], []))
+
+    def test_a_claude_server_that_could_not_be_added_back_is_never_moved(self):
+        for name, entry in self.REFUSED.items():
+            with self.subTest(name):
+                calls = len(self.claude_calls())
+                self.write_config({"first": {"command": "a-mcp"}, name: entry,
+                                   "late": {"command": "b-mcp"}})
+                for command in ("wrap", "unwrap"):
+                    run = self.nap(command)
+                    self.assertEqual((run.returncode, run.stderr), (0, ""))
+                    # unwrap has nothing to say about a server nothing wraps.
+                    if command == "wrap":
+                        self.assertIn(self.left_alone(name), run.stdout.splitlines())
+                    self.assertEqual(self.servers()[name], entry)
+                    # As with an http server: it stays, and the ones moved around it go after.
+                    self.assertEqual(list(self.servers()), [name, "first", "late"])
+                self.assertNotIn(name, [call[4] for call in self.claude_calls()[calls:]])
+
+    def test_unwrap_leaves_a_wrapped_server_it_could_not_add_back(self):
+        entry = {"command": "mcp-nap", "args": ["a.b", "--", "dot-mcp"]}
+        self.write_config({"a.b": entry})
+        run = self.nap("unwrap")
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+        self.assertIn(self.left_alone("a.b"), run.stdout.splitlines())
+        self.assertEqual(self.servers(), {"a.b": entry})
+        self.assertEqual(self.claude_calls(), [])
+
+    def test_wrap_new_says_nothing_about_a_server_claude_could_not_add_back(self):
+        self.wrapped_once()
+        self.add(**self.REFUSED)
+        calls = self.claude_calls()
+        self.assert_silent_and_writes_nothing()
+        self.assertEqual(self.claude_calls(), calls)
+        self.add(notes=self.NOTES)
+        self.assertEqual(self.message(),
+                         "mcp-nap: 1 new server now sleeps until it is called (notes), from the "
+                         "next session on. To undo: mcp-nap unwrap notes")
+        for name, entry in self.REFUSED.items():
+            self.assertEqual(self.servers()[name], entry)
+
+    def test_a_new_cursor_server_is_said_to_start_after_a_restart(self):
+        self.wrapped_client_with_new("cursor", web={"command": "web-mcp"})
+        self.assertEqual(self.message(),
+                         "mcp-nap: 1 new Cursor server now sleeps until it is called (web), once "
+                         "Cursor restarts. To undo: mcp-nap unwrap web --client cursor")
+        self.assert_napping(self.client_config("cursor")["web"], "web", {"command": "web-mcp"})
+        self.assertEqual(self.claude_calls(), [])
+        self.assert_silent_and_writes_nothing()
+
+    def test_a_new_vs_code_server_is_named_with_its_client(self):
+        self.wrapped_client_with_new("vscode", web={"command": "web-mcp"})
+        self.assertEqual(self.message(),
+                         "mcp-nap: 1 new VS Code server now sleeps until it is called (web), once "
+                         "VS Code restarts. To undo: mcp-nap unwrap web --client vscode")
+        self.assert_napping(self.client_config("vscode")["web"], "web", {"command": "web-mcp"})
+
+    def test_each_client_gets_its_own_line_of_one_message(self):
+        self.wrapped_once()
+        self.add(notes=self.NOTES)
+        self.wrapped_client_with_new("cursor", web={"command": "web-mcp"},
+                                     db={"command": "db-mcp"})
+        self.assertEqual(self.message(),
+                         "mcp-nap: 1 new server now sleeps until it is called (notes), from the "
+                         "next session on. To undo: mcp-nap unwrap notes\n"
+                         "mcp-nap: 2 new Cursor servers now sleep until they are called (web, db), "
+                         "once Cursor restarts. To undo: mcp-nap unwrap web db --client cursor")
+
+    def cut_claude(self, *rules):
+        CutOff.cut_claude(self, *rules)
+
+    def test_a_failing_claude_leaves_the_entry_says_why_and_is_not_tried_again(self):
+        self.wrapped_once()
+        self.add(notes=self.NOTES)
+        self.cut_claude({"verb": "remove", "name": "notes", "do": "fail", "say": "no luck."})
+        self.assertEqual(self.message(),
+                         "mcp-nap: could not wrap 1 new server (notes): no luck. To try again: "
+                         "mcp-nap setup")
+        self.assertEqual(self.servers()["notes"], self.NOTES)
+        backups, calls = self.backups(), self.claude_calls()
+        self.assertIsNone(self.message())
+        self.assertEqual((self.backups(), self.claude_calls()), (backups, calls))
+
+    def test_a_refused_new_entry_puts_the_old_one_back_and_only_the_first_line_is_shown(self):
+        self.wrapped_once()
+        self.add(notes=self.NOTES)
+        self.cut_claude({"verb": "add-json", "name": "notes", "do": "fail", "say": "boom."})
+        self.assertEqual(self.message(),
+                         "mcp-nap: could not wrap 1 new server (notes): claude mcp add-json notes "
+                         "failed, put the old entry back: boom. To try again: mcp-nap setup")
+        self.assertEqual(self.servers()["notes"], self.NOTES)
+        self.assertEqual(CutOff.record(self), b"")
+        self.assertIsNone(self.message())
+
+    def test_without_the_claude_cli_the_reason_is_given(self):
+        self.wrapped_once()
+        self.add(notes=self.NOTES)
+        self.env["PATH"] = os.path.join(self.home, "nowhere")
+        self.assertEqual(self.message(),
+                         "mcp-nap: could not wrap 1 new server (notes): no `claude` on PATH; it "
+                         "edits the config so live sessions don't clobber it. To try again: "
+                         "mcp-nap setup")
+        self.assertEqual(self.servers()["notes"], self.NOTES)
+
+    def test_a_claude_that_fails_does_not_stop_cursor_from_being_wrapped(self):
+        self.wrapped_once()
+        self.add(notes=self.NOTES)
+        self.wrapped_client_with_new("cursor", web={"command": "web-mcp"})
+        self.cut_claude({"verb": "remove", "name": "notes", "do": "fail", "say": "no luck"})
+        self.assertEqual(self.message(),
+                         "mcp-nap: could not wrap 1 new server (notes): no luck. To try again: "
+                         "mcp-nap setup\n"
+                         "mcp-nap: 1 new Cursor server now sleeps until it is called (web), once "
+                         "Cursor restarts. To undo: mcp-nap unwrap web --client cursor")
+
+    def test_a_server_that_will_not_go_back_is_said_and_only_claude_code_is_left_for_later(self):
+        self.wrapped_once()
+        self.add(notes=self.NOTES)
+        self.cut_claude({"verb": "add-json", "name": "notes", "do": "fail", "times": 3,
+                         "say": "still broken."})
+        self.assertNotEqual(self.nap("wrap", "notes").returncode, 0)
+        self.add(more={"command": "more-mcp"})
+        path, record, backups = CutOff.record_path(self), CutOff.record(self), self.backups()
+        self.wrapped_client_with_new("cursor", web={"command": "web-mcp"})
+        self.assertEqual(self.message(),
+                         "mcp-nap: could not put back notes: still broken. To try again: mcp-nap "
+                         "setup\n"
+                         "mcp-nap: 1 new Cursor server now sleeps until it is called (web), once "
+                         "Cursor restarts. To undo: mcp-nap unwrap web --client cursor")
+        with open(path, "rb") as f:
+            self.assertEqual((f.read(), self.backups()), (record, backups))
+        self.assertEqual(json.loads(record)["out"], "notes")
+        self.assertEqual(self.servers()["more"], {"command": "more-mcp"})
+
+    @unittest.skipIf(os.name == "nt", "no SIGKILL to send to the parent, which is cmd.exe there")
+    def test_a_wrap_that_was_killed_and_said_nothing_still_gets_a_reason(self):
+        self.wrapped_once()
+        self.add(notes=self.NOTES)
+        self.cut_claude({"verb": "remove", "name": "notes", "do": "kill-parent"})
+        self.assertEqual(self.message(),
+                         "mcp-nap: could not wrap 1 new server (notes): it was stopped before it "
+                         "finished. To try again: mcp-nap setup")
+        self.assertEqual(self.servers()["notes"], self.NOTES)
+
+    @unittest.skipIf(os.name == "nt", "symlinks need admin on Windows")
+    def test_the_entry_starts_mcp_nap_by_the_path_the_hook_used(self):
+        # uv tool install links to the program, and wrap writes the link, not where it points.
+        self.wrapped_once()
+        self.add(notes=self.NOTES)
+        link = os.path.join(self.home, "local", "mcp-nap")
+        os.mkdir(os.path.dirname(link))
+        os.symlink(os.path.abspath(NAP), link)
+        subprocess.run([link, "wrap-new"], env=self.env, check=True, capture_output=True,
+                       timeout=60)
+        self.assertEqual(self.servers()["notes"]["command"], link)
+
+    def test_two_runs_started_together_make_one_backup_and_one_message(self):
+        self.wrapped_once()
+        for turn in range(5):
+            with self.subTest(turn=turn):
+                name = "n%d" % turn
+                self.add(**{name: {"command": name}})
+                before = len(self.backups())
+                runs = [subprocess.Popen([NAP, "wrap-new"], env=self.env, stdin=subprocess.DEVNULL,
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                         encoding="utf-8") for _ in range(2)]
+                said = []
+                for run in runs:
+                    out, err = run.communicate(timeout=60)
+                    self.assertEqual((run.returncode, err), (0, ""))
+                    said.append(out)
+                [spoken] = [out for out in said if out]
+                self.assertEqual(json.loads(spoken)["systemMessage"],
+                                 "mcp-nap: 1 new server now sleeps until it is called (%s), from "
+                                 "the next session on. To undo: mcp-nap unwrap %s" % (name, name))
+                self.assertEqual(len(self.backups()), before + 1)
+                self.assert_napping(self.servers()[name], name, {"command": name})
+
+    @unittest.skipIf(os.name == "nt", "holds the lock with flock")
+    def test_a_server_another_run_wrapped_first_is_not_announced(self):
+        import fcntl
+        self.wrapped_client_with_new("cursor", web={"command": "web-mcp"})
+        unwrapped = self.client_config("cursor")
+        self.assertEqual(self.nap("wrap", "--client", "cursor").returncode, 0)
+        done = self.client_config("cursor")
+        path = self.client_config("cursor", {**done, "web": unwrapped["web"]})
+        for backup in os.listdir(os.path.dirname(path)):
+            if backup != "mcp.json":
+                with open(os.path.join(os.path.dirname(path), backup)) as f:
+                    if "web" in json.load(f)["mcpServers"]:
+                        os.remove(os.path.join(os.path.dirname(path), backup))
+        cache = os.path.join(self.home, ".cache", "mcp-nap")
+        locks = [open(os.path.join(cache, name), "rb")
+                 for name in os.listdir(cache) if name.startswith("edit-")]
+        for lock in locks:
+            self.addCleanup(lock.close)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        run = subprocess.Popen([NAP, "wrap-new"], env=self.env, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8")
+        self.addCleanup(run.kill)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            run.wait(1.5)
+        self.client_config("cursor", done)
+        for lock in locks:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        self.assertEqual(run.communicate(timeout=30), ("", ""))
+        self.assertEqual(run.returncode, 0)
+
+
+# The fake claude again, but told by claude-cut.json in HOME to go wrong on some calls: "fail"
+# says why and changes nothing; "hang" leaves claude-hung and waits for claude-release, then
+# does its work if that says go; "kill-parent" takes the mcp-nap that called it down.
+CUT_CLAUDE = FAKE_CLAUDE.replace('with open(path, encoding="utf-8") as f:', r"""import signal, time
+here = os.environ["HOME"]
+plan = os.path.join(here, "claude-cut.json")
+rules = []
+if os.path.exists(plan):
+    with open(plan) as f:
+        rules = json.load(f)
+for rule in rules:
+    if rule["verb"] == args[1] and rule["name"] == args[4] and rule.get("times", 1) > 0:
+        rule["times"] = rule.get("times", 1) - 1
+        with open(plan, "w") as f:
+            json.dump(rules, f)
+        if rule["do"] == "fail":
+            sys.exit(rule.get("say", "boom"))
+        if rule["do"] == "kill-parent":
+            os.kill(os.getppid(), signal.SIGKILL)
+            sys.exit(1)
+        with open(os.path.join(here, "claude-hung"), "w") as f:
+            f.write(str(os.getpid()))
+        release = os.path.join(here, "claude-release")
+        deadline = time.monotonic() + 60
+        while not os.path.exists(release) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        word = "die"
+        if os.path.exists(release):
+            with open(release) as f:
+                word = f.read()
+        if word != "go":
+            open(os.path.join(here, "claude-gone"), "w").close()
+            sys.exit(1)
+        break
+with open(path, encoding="utf-8") as f:""", 1)
+
+
+class CutOff(unittest.TestCase):
+    """A run that dies between claude's remove and add-json, and the next run that heals it."""
+
+    write_config = WrapUnwrap.write_config
+    servers = WrapUnwrap.servers
+    nap = WrapUnwrap.nap
+    claude_calls = WrapUnwrap.claude_calls
+    backups = WrapUnwrap.backups
+    add = Remind.add
+    wrap = Remind.wrap
+    wrap_new = WrapNew.wrap_new
+    message = WrapNew.message
+    wrapped_once = WrapNew.wrapped_once
+    assert_napping = WrapNew.assert_napping
+    OLD = WrapNew.OLD
+    NOTES = WrapNew.NOTES
+    REMOTE = {"type": "http", "url": "https://mcp.example.com/mcp"}
+    BACK = "put back notes: an earlier run was cut off"
+    BACK_MESSAGE = "mcp-nap: put back notes, which a run that was cut off had left out"
+    NEW_MESSAGE = ("mcp-nap: 1 new server now sleeps until it is called (notes), from the next "
+                   "session on. To undo: mcp-nap unwrap notes")
+
+    def setUp(self):
+        WrapUnwrap.setUp(self)
+        self.env.pop("XDG_CACHE_HOME", None)
+
+    def cut_claude(self, *rules):
+        with open(os.path.join(self.home, "bin", "claude"), "w") as f:
+            f.write(CUT_CLAUDE)
+        with open(os.path.join(self.home, "claude-cut.json"), "w") as f:
+            json.dump(rules, f)
+
+    def record_path(self):
+        cache = os.path.join(self.home, ".cache", "mcp-nap")
+        found = [name for name in os.listdir(cache) if name.startswith("edit-")]
+        self.assertEqual(len(found), 1, found)
+        self.assertRegex(found[0], r"^edit-[0-9a-f]{16}\.lock$")
+        return os.path.join(cache, found[0])
+
+    def record(self):
+        with open(CutOff.record_path(self), "rb") as f:
+            return f.read()
+
+    def in_home(self, name):
+        return os.path.join(self.home, name)
+
+    def release(self, word):
+        with open(self.in_home("claude-release.tmp"), "w") as f:
+            f.write(word)
+        os.replace(self.in_home("claude-release.tmp"), self.in_home("claude-release"))
+
+    def hang_at(self, verb, name, *args, **popen):
+        """Starts mcp-nap and returns it once its claude is stuck in the call verb name."""
+        self.cut_claude({"verb": verb, "name": name, "do": "hang"})
+        for left_over in ("claude-hung", "claude-release", "claude-gone"):
+            if os.path.exists(self.in_home(left_over)):
+                os.remove(self.in_home(left_over))
+        run = subprocess.Popen([NAP, *args], env=self.env, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **popen)
+        self.addCleanup(run.wait, 30)
+        self.addCleanup(run.kill)
+        until(lambda: os.path.exists(self.in_home("claude-hung")), "claude to be called")
+        return run
+
+    def let_the_stuck_claude_die(self):
+        self.release("die")
+        until(lambda: os.path.exists(self.in_home("claude-gone")), "the stuck claude to leave")
+
+    def cut(self, verb, name, *args):
+        """Kills mcp-nap outright while its claude is in the call verb name. The claude is
+        still there, as it would be, until the test is over."""
+        run = self.hang_at(verb, name, *args)
+        run.kill()
+        run.wait(30)
+        # Before the temporary HOME goes; cleanups run last first.
+        self.addCleanup(self.let_the_stuck_claude_die)
+
+    def cut_off_notes(self, *args):
+        """notes is out of the config: a wrap of it was killed before the new entry went in."""
+        self.write_config({"notes": self.NOTES, "remote": self.REMOTE})
+        self.cut("add-json", "notes", *(args or ("wrap",)))
+        self.assertEqual(self.servers(), {"remote": self.REMOTE})
+
+    def added_back(self, since):
+        """The entries handed to add-json after the first since calls."""
+        return [(call[4], json.loads(call[5])) for call in self.claude_calls()[since:]
+                if call[1] == "add-json"]
+
+    def assert_no_secret_in_the_record(self):
+        # The temporary HOME has a random name, which can spell anything.
+        record = self.record().replace(json.dumps(self.home)[1:-1].encode(), b"~")
+        for secret in (b"sk-live-1", b"tok-secret-2", b"TOKEN", b"--key", b"npx"):
+            self.assertNotIn(secret, record)
+
+    def test_the_record_names_the_lost_server_and_the_backup_and_holds_no_entry(self):
+        self.cut_off_notes()
+        [backup] = self.backups()
+        self.assertEqual(json.loads(self.record()),
+                         {"backup": self.in_home(backup), "out": "notes", "left": ["notes"]})
+        self.assert_no_secret_in_the_record()
+        if os.name != "nt":
+            self.assertEqual(os.stat(self.record_path()).st_mode & 0o777, 0o600)
+            self.assertEqual(os.stat(os.path.dirname(self.record_path())).st_mode & 0o777, 0o700)
+
+    def test_the_record_is_emptied_by_a_run_that_finishes(self):
+        self.write_config({"notes": self.NOTES})
+        self.wrap()
+        self.assertEqual(self.record(), b"")
+        self.assertEqual(self.nap("unwrap").returncode, 0)
+        self.assertEqual(self.record(), b"")
+
+    def test_the_record_follows_xdg_cache_home(self):
+        self.env["XDG_CACHE_HOME"] = self.in_home("xdg")
+        self.write_config({"notes": self.NOTES})
+        self.wrap()
+        [name] = os.listdir(os.path.join(self.env["XDG_CACHE_HOME"], "mcp-nap"))
+        self.assertRegex(name, r"^edit-[0-9a-f]{16}\.lock$")
+
+    def test_a_dry_run_makes_no_record(self):
+        self.write_config({"notes": self.NOTES})
+        self.assertEqual(self.nap("wrap", "--dry-run").returncode, 0)
+        self.assertFalse(os.path.exists(self.in_home(".cache")))
+
+    def healed_by(self, *args):
+        self.cut_off_notes()
+        since = len(self.claude_calls())
+        run = self.nap(*args)
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+        self.assertEqual(self.added_back(since)[0], ("notes", self.NOTES))
+        self.assertEqual(self.record(), b"")
+        return run.stdout
+
+    def test_wrap_puts_a_lost_server_back_and_then_wraps_it(self):
+        for args in (["wrap"], ["wrap", "notes"]):
+            with self.subTest(args=args):
+                shown = self.healed_by(*args)
+                self.assertIn(self.BACK, shown.splitlines())
+                self.assertIn("wrapped: notes", shown.splitlines())
+                self.assertEqual(self.nap("unwrap").returncode, 0)
+                self.assertEqual(self.servers(), {"remote": self.REMOTE, "notes": self.NOTES})
+
+    def test_unwrap_puts_a_lost_server_back_as_it_was(self):
+        shown = self.healed_by("unwrap")
+        self.assertIn(self.BACK, shown.splitlines())
+        self.assertEqual(self.servers(), {"remote": self.REMOTE, "notes": self.NOTES})
+
+    def test_setup_with_yes_puts_a_lost_server_back_with_nothing_else_to_wrap(self):
+        shown = self.healed_by("setup", "--yes")
+        self.assertRegex(shown, r"(?m)^  notes +goes back in: an earlier run was cut off$")
+        self.assertIn(self.BACK, shown.splitlines())
+        self.assertEqual(self.nap("unwrap").returncode, 0)
+        self.assertEqual(self.servers(), {"remote": self.REMOTE, "notes": self.NOTES})
+
+    def test_setup_undo_puts_a_lost_server_back(self):
+        shown = self.healed_by("setup", "--undo", "--yes")
+        self.assertIn(self.BACK, shown.splitlines())
+        self.assertEqual(self.servers(), {"remote": self.REMOTE, "notes": self.NOTES})
+
+    def test_setup_only_shows_the_lost_server_until_told_to_go_ahead(self):
+        self.cut_off_notes()
+        config, record, calls = self.servers(), self.record(), self.claude_calls()
+        run = self.nap("setup")
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+        self.assertRegex(run.stdout, r"(?m)^  notes +goes back in: an earlier run was cut off$")
+        self.assertIn("Nothing changed yet. To go ahead: mcp-nap setup --yes",
+                      run.stdout.splitlines())
+        self.assertEqual((self.servers(), self.record(), self.claude_calls()),
+                         (config, record, calls))
+
+    def test_wrap_new_puts_a_lost_server_back_wraps_it_and_says_both(self):
+        self.wrapped_once()
+        self.add(notes=self.NOTES)
+        self.cut("add-json", "notes", "wrap", "notes")
+        since = len(self.claude_calls())
+        self.assertEqual(self.message(), self.BACK_MESSAGE + "\n" + self.NEW_MESSAGE)
+        self.assertEqual(self.added_back(since)[0], ("notes", self.NOTES))
+        self.assert_napping(self.servers()["notes"], "notes", self.NOTES)
+        self.assertEqual(self.record(), b"")
+        self.assertIsNone(self.message())
+
+    def test_wrap_new_heals_a_first_wrap_that_was_cut_off(self):
+        # No server is wrapped yet, so only the record says notes still wants wrapping.
+        self.cut_off_notes()
+        self.assertEqual(self.message(), self.BACK_MESSAGE + "\n" + self.NEW_MESSAGE)
+        self.assert_napping(self.servers()["notes"], "notes", self.NOTES)
+
+    def test_wrap_new_goes_on_to_the_servers_the_cut_off_run_never_reached(self):
+        entries = {name: {"command": name + "-mcp"} for name in ("a", "b", "c")}
+        self.write_config(entries)
+        self.cut("add-json", "a", "wrap")
+        self.assertEqual(json.loads(self.record())["left"], ["a", "b", "c"])
+        said = self.message().splitlines()
+        self.assertEqual(said[0], "mcp-nap: put back a, which a run that was cut off had left out")
+        found = re.fullmatch(r"mcp-nap: 3 new servers now sleep until they are called "
+                             r"\((.+)\), from the next session on\. To undo: mcp-nap unwrap (.+)",
+                             said[1])
+        self.assertTrue(found, said)
+        self.assertEqual(sorted(found[1].split(", ")), ["a", "b", "c"])
+        self.assertEqual(found[2].split(" "), found[1].split(", "))
+        for name, entry in entries.items():
+            self.assert_napping(self.servers()[name], name, entry)
+
+    def test_a_run_cut_off_before_a_remove_leaves_nothing_to_put_back_only_to_wrap(self):
+        self.write_config({"a": {"command": "a-mcp"}, "b": {"command": "b-mcp"}})
+        self.cut("remove", "b", "wrap")
+        self.assertEqual(sorted(self.servers()), ["a", "b"])
+        self.assertEqual(json.loads(self.record())["out"], "b")
+        self.assertEqual(json.loads(self.record())["left"], ["b"])
+        # On Unix it holds the lock until it ends.
+        self.let_the_stuck_claude_die()
+        since = len(self.claude_calls())
+        self.assertEqual(self.message(),
+                         "mcp-nap: 1 new server now sleeps until it is called (b), from the next "
+                         "session on. To undo: mcp-nap unwrap b")
+        # a is already wrapped, and is added again after b to keep the order.
+        self.assertEqual([call[4] for call in self.claude_calls()[since:]], ["b", "b", "a", "a"])
+        self.assert_napping(self.servers()["b"], "b", {"command": "b-mcp"})
+
+    @unittest.skipIf(os.name == "nt", "the remove holds the lock on Unix only")
+    def test_a_run_waits_for_the_remove_of_a_killed_one_and_then_puts_the_server_back(self):
+        self.wrapped_once()
+        self.add(notes=self.NOTES)
+        first = self.hang_at("remove", "notes", "wrap", "notes")
+        first.kill()
+        first.wait(30)
+        second = subprocess.Popen([NAP, "wrap-new"], env=self.env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8")
+        self.addCleanup(second.kill)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            second.wait(1.5)
+        self.assertIn("notes", self.servers())
+        self.release("go")
+        out, err = second.communicate(timeout=60)
+        self.assertEqual((second.returncode, err), (0, ""))
+        self.assertEqual(json.loads(out),
+                         {"systemMessage": self.BACK_MESSAGE + "\n" + self.NEW_MESSAGE})
+        self.assert_napping(self.servers()["notes"], "notes", self.NOTES)
+
+    def test_a_bare_server_that_was_only_being_moved_goes_back_bare_and_stays_bare(self):
+        keep = {"type": "stdio", "command": "keep-mcp", "args": ["--key=sk-live-1"],
+                "env": {"TOKEN": "tok-secret-2"}}
+        self.write_config({"a": {"command": "a-mcp"}, "keep": keep})
+        self.cut("add-json", "keep", "wrap", "a")
+        self.assertEqual(list(self.servers()), ["a"])
+        self.assertEqual(json.loads(self.record())["out"], "keep")
+        self.assertEqual(json.loads(self.record())["left"], [])
+        self.assert_no_secret_in_the_record()
+        self.assertEqual(self.message(),
+                         "mcp-nap: put back keep, which a run that was cut off had left out")
+        self.assertEqual(self.servers()["keep"], keep)
+        self.assertIsNone(self.message())
+        self.assertEqual(self.servers()["keep"], keep)
+
+    def test_a_cut_off_unwrap_gets_the_wrapped_entry_back_and_wrap_new_leaves_it(self):
+        self.write_config({"notes": self.NOTES})
+        self.wrap()
+        wrapped = self.servers()["notes"]
+        self.cut("add-json", "notes", "unwrap")
+        self.assertEqual(self.servers(), {})
+        self.assertEqual(self.message(), self.BACK_MESSAGE)
+        self.assertEqual(self.servers(), {"notes": wrapped})
+
+    def test_a_dry_run_only_says_what_would_go_back(self):
+        self.cut_off_notes()
+        state = lambda: (self.servers(), self.record(), self.claude_calls(), self.backups())
+        before = state()
+        for command in ("wrap", "unwrap"):
+            with self.subTest(command):
+                run = self.nap(command, "--dry-run")
+                self.assertEqual((run.returncode, run.stderr), (0, ""))
+                self.assertIn("would put back notes: an earlier run was cut off",
+                              run.stdout.splitlines())
+                self.assertNotIn(self.BACK, run.stdout.splitlines())
+                self.assertEqual(state(), before)
+
+    def test_remind_and_doctor_put_nothing_back(self):
+        self.cut_off_notes()
+        record, calls = self.record(), self.claude_calls()
+        for command in ("remind", "doctor"):
+            self.assertEqual(self.nap(command).returncode, 0)
+        self.assertEqual((self.record(), self.claude_calls()), (record, calls))
+
+    def test_when_the_new_entry_and_the_old_one_are_both_refused_the_next_run_heals(self):
+        self.write_config({"notes": self.NOTES})
+        self.cut_claude({"verb": "add-json", "name": "notes", "do": "fail", "times": 2})
+        run = self.nap("wrap")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("and the old entry is gone", run.stderr)
+        self.assertEqual(self.servers(), {})
+        self.assertEqual(json.loads(self.record())["out"], "notes")
+        self.assert_no_secret_in_the_record()
+        run = self.nap("wrap")
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+        self.assertIn(self.BACK, run.stdout.splitlines())
+        self.assertEqual(self.nap("unwrap").returncode, 0)
+        self.assertEqual(self.servers(), {"notes": self.NOTES})
+
+    def test_a_server_that_will_not_go_back_stays_on_record_until_it_does(self):
+        self.write_config({"notes": self.NOTES})
+        self.cut_claude({"verb": "add-json", "name": "notes", "do": "fail", "times": 3,
+                         "say": "still broken"})
+        self.assertNotEqual(self.nap("wrap").returncode, 0)
+        record = self.record()
+        run = self.nap("wrap")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("still broken", run.stderr)
+        self.assertEqual((self.servers(), self.record()), ({}, record))
+        run = self.nap("wrap")
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+        self.assertIn(self.BACK, run.stdout.splitlines())
+
+    def test_wrap_new_that_loses_a_server_says_so_and_the_next_one_heals_it(self):
+        self.wrapped_once()
+        self.add(notes=self.NOTES)
+        self.cut_claude({"verb": "add-json", "name": "notes", "do": "fail", "times": 2})
+        self.assertEqual(self.message(),
+                         "mcp-nap: could not wrap 1 new server (notes): claude mcp add-json notes "
+                         "failed, and the old entry is gone: boom. To try again: mcp-nap setup")
+        self.assertNotIn("notes", self.servers())
+        self.assertEqual(self.message(), self.BACK_MESSAGE + "\n" + self.NEW_MESSAGE)
+        self.assert_napping(self.servers()["notes"], "notes", self.NOTES)
+
+    def test_a_record_whose_backup_is_gone_is_dropped_quietly(self):
+        self.cut_off_notes()
+        os.remove(self.in_home(self.backups()[0]))
+        calls = self.claude_calls()
+        self.assertIsNone(self.message())
+        self.assertEqual((self.record(), self.claude_calls()), (b"", calls))
+        self.assertEqual(self.servers(), {"remote": self.REMOTE})
+
+    def test_a_record_whose_backup_no_longer_has_the_server_is_dropped_quietly(self):
+        self.cut_off_notes()
+        with open(self.in_home(self.backups()[0]), "w") as f:
+            json.dump({"mcpServers": {}}, f)
+        calls = self.claude_calls()
+        run = self.nap("wrap")
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+        self.assertNotIn("put back", run.stdout)
+        self.assertEqual((self.record(), self.claude_calls()), (b"", calls))
+
+    def test_a_server_added_again_by_hand_is_not_overwritten(self):
+        self.cut_off_notes()
+        mine = {"type": "http", "url": "https://notes.example.com/mcp"}
+        self.add(notes=mine)
+        calls = self.claude_calls()
+        self.assertIsNone(self.message())
+        self.assertEqual((self.record(), self.claude_calls()), (b"", calls))
+        self.assertEqual(self.servers()["notes"], mine)
+
+    def test_a_record_that_cannot_be_read_counts_as_none(self):
+        self.write_config({"notes": self.NOTES})
+        self.wrap()
+        self.assertEqual(self.nap("unwrap").returncode, 0)
+        with open(self.record_path(), "w") as f:
+            f.write('{"backup": ')
+        run = self.nap("setup")
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+        self.assertNotIn("goes back in", run.stdout)
+        run = self.nap("wrap")
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+        self.assertIn("wrapped: notes", run.stdout.splitlines())
+
+    def test_a_config_that_cannot_be_locked_is_still_wrapped(self):
+        # A file where the cache folder should be: no record and no lock can be had.
+        with open(self.in_home(".cache"), "w"):
+            pass
+        self.write_config({"notes": self.NOTES})
+        run = self.nap("wrap")
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+        self.assertIn("--", self.servers()["notes"]["args"])
+
+    def test_a_second_wrap_waits_for_the_first_and_makes_no_backup(self):
+        self.write_config({"notes": self.NOTES})
+        first = self.hang_at("add-json", "notes", "wrap")
+        second = subprocess.Popen([NAP, "wrap"], env=self.env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8")
+        self.addCleanup(second.kill)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            second.wait(1.5)
+        self.release("go")
+        out, err = second.communicate(timeout=30)
+        self.assertEqual((second.returncode, err, first.wait(30)), (0, "", 0))
+        self.assertIn("left notes alone: already runs through mcp-nap", out.splitlines())
+        self.assertIn("nothing to wrap", out.splitlines())
+        self.assertEqual(len(self.backups()), 1)
+
+    def test_a_wrap_new_that_starts_while_another_is_working_waits_and_says_nothing(self):
+        self.wrapped_once()
+        self.add(notes=self.NOTES)
+        self.cut_claude({"verb": "add-json", "name": "notes", "do": "hang"})
+        runs = []
+        def start():
+            run = subprocess.Popen([NAP, "wrap-new"], env=self.env, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8")
+            self.addCleanup(run.kill)
+            runs.append(run)
+        start()
+        until(lambda: os.path.exists(self.in_home("claude-hung")), "claude to be called")
+        start()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            runs[1].wait(1.5)
+        self.release("go")
+        said = [run.communicate(timeout=60) for run in runs]
+        self.assertEqual(said[1], ("", ""))
+        self.assertEqual(json.loads(said[0][0]), {"systemMessage": self.NEW_MESSAGE})
+        self.assertEqual(len(self.backups()), 2)
+
+    def test_the_wrap_goes_on_when_the_hook_is_killed_with_everything_in_its_group(self):
+        self.wrapped_once()
+        self.add(notes=self.NOTES)
+        # On Windows only the hook itself can be killed, which its child has to outlive too.
+        group = {} if os.name == "nt" else {"start_new_session": True}
+        hook = self.hang_at("add-json", "notes", "wrap-new", **group)
+        self.assertNotIn("notes", self.servers())
+        if os.name == "nt":
+            hook.kill()
+        else:
+            os.killpg(hook.pid, signal.SIGKILL)
+        hook.wait(30)
+        self.release("go")
+        until(lambda: "notes" in self.servers() and self.record() == b"",
+              "the cut loose wrap to finish")
+        self.assert_napping(self.servers()["notes"], "notes", self.NOTES)
+
+    @unittest.skipIf(os.name == "nt", "taskkill /T finds the wrap there, and the record covers that")
+    def test_the_wrap_goes_on_when_claude_code_ends_all_it_can_find_of_the_hook(self):
+        self.wrapped_once()
+        self.add(notes=self.NOTES)
+        hook = self.hang_at("add-json", "notes", "wrap-new", start_new_session=True)
+        self.assertNotIn("notes", self.servers())
+        # By group and by parent id, SIGTERM first, as Claude Code 2.1.358 does it.
+        listed = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid="], check=True,
+                                capture_output=True, text=True).stdout
+        procs = [[int(word) for word in line.split()] for line in listed.splitlines()]
+        found = {hook.pid}
+        while more := {pid for pid, parent, group in procs
+                       if parent in found or group == hook.pid} - found:
+            found |= more
+        for signum in (signal.SIGTERM, signal.SIGKILL):
+            for pid in found:
+                try:
+                    os.kill(pid, signum)
+                except ProcessLookupError:
+                    pass
+        hook.wait(30)
+        self.release("go")
+        until(lambda: "notes" in self.servers() and self.record() == b"",
+              "the cut loose wrap to finish")
+        self.assert_napping(self.servers()["notes"], "notes", self.NOTES)
+
+    @unittest.skipIf(os.name == "nt", "no SIGKILL to send to the parent, which is cmd.exe there")
+    def test_the_wrap_itself_killed_mid_edit_is_healed_by_the_next_session(self):
+        self.wrapped_once()
+        self.add(notes=self.NOTES)
+        self.cut_claude({"verb": "add-json", "name": "notes", "do": "kill-parent"})
+        first = self.message()
+        self.assertTrue(first.startswith("mcp-nap: could not wrap 1 new server (notes):"), first)
+        self.assertNotIn("notes", self.servers())
+        self.assert_no_secret_in_the_record()
+        self.assertEqual(self.message(), self.BACK_MESSAGE + "\n" + self.NEW_MESSAGE)
+        self.assert_napping(self.servers()["notes"], "notes", self.NOTES)
+
+
 class SetupReminder(unittest.TestCase):
     """The Claude Code hook that setup puts in settings.json, and takes out again."""
 
     write_config = WrapUnwrap.write_config
     nap = WrapUnwrap.nap
-    QUESTION = "Remind you in Claude Code when a new server isn't wrapped? [y/N]"
+    QUESTION = "Wrap servers you add later automatically? [Y/n]"
 
     def setUp(self):
         WrapUnwrap.setUp(self)
@@ -1852,11 +2793,161 @@ class SetupReminder(unittest.TestCase):
         self.assertIn("(new)", json.loads(run.stdout)["systemMessage"])
 
     def test_yes_alone_only_says_how_to_turn_it_on(self):
+        hint = (r"(?m)^Claude Code can wrap new servers by itself\. To turn that on: "
+                r".*mcp-nap\S* setup --wrap-new --yes$")
         for _ in ("wraps", "has nothing left to wrap"):
-            self.assertIn("setup --remind --yes", self.setup_command("--yes"))
+            self.assertRegex(self.setup_command("--yes"), hint)
             self.assertFalse(os.path.exists(self.settings))
+        # With only the reminder on, the question would still be asked.
         self.setup_command("--yes", "--remind")
-        self.assertNotIn("--remind", self.setup_command("--yes"))
+        before = self.settings_bytes()
+        self.assertRegex(self.setup_command("--yes"), hint)
+        self.assertEqual(self.settings_bytes(), before)
+        self.setup_command("--yes", "--wrap-new")
+        self.assertNotIn("--wrap-new", self.setup_command("--yes"))
+
+    def add_server(self, name):
+        with open(self.config) as f:
+            config = json.load(f)
+        config["mcpServers"][name] = {"command": "npx", "args": [name]}
+        with open(self.config, "w") as f:
+            json.dump(config, f)
+
+    def commands(self):
+        """The word each of our hooks runs, in the order they are in."""
+        return [hook["args"][0] for group in self.hooks().get("SessionStart", [])
+                for hook in group["hooks"] if "args" in hook]
+
+    def test_wrap_new_adds_a_hook_that_wraps_what_is_added_later(self):
+        shown = self.setup_command("--yes", "--wrap-new")
+        self.assertIn("Claude Code hook  %s\n  a new session wraps the servers you added since, "
+                      "so they sleep until called\n" % self.settings, shown)
+        self.assertIn("automatic wrapping on: %s" % self.settings, shown.splitlines())
+        [group] = self.hooks()["SessionStart"]
+        command = group["hooks"][0]["command"]
+        self.assertEqual(group, {"matcher": "startup", "hooks": [
+            {"type": "command", "command": command, "args": ["wrap-new"], "timeout": 60}]})
+        self.assertTrue(os.path.isabs(command), command)
+        self.add_server("new")
+        run = subprocess.run([command, "wrap-new"], env=self.env, input="{}",
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+        self.assertIn("(new)", json.loads(run.stdout)["systemMessage"])
+        with open(self.config) as f:
+            self.assertIn("--", json.load(f)["mcpServers"]["new"]["args"])
+
+    def test_the_reminder_hook_stays_as_it_was_and_each_replaces_the_other(self):
+        shown = self.setup_command("--yes", "--remind")
+        self.assertIn("Claude Code hook  %s\n  a new session says when a server was added and "
+                      "isn't wrapped\n" % self.settings, shown)
+        self.assertIn("reminder on: %s" % self.settings, shown.splitlines())
+        [group] = self.hooks()["SessionStart"]
+        command = group["hooks"][0]["command"]
+        remind = {"matcher": "startup",
+                  "hooks": [{"type": "command", "command": command, "args": ["remind"]}]}
+        self.assertEqual(group, remind)
+        shown = self.setup_command("--yes", "--wrap-new")
+        self.assertIn("automatic wrapping on: %s" % self.settings, shown.splitlines())
+        self.assertEqual(self.commands(), ["wrap-new"])
+        self.setup_command("--yes", "--remind")
+        self.assertEqual(self.hooks(), {"SessionStart": [remind]})
+
+    def test_swapping_the_hook_leaves_every_other_hook_alone(self):
+        other = {"matcher": "startup", "hooks": [{"type": "command", "command": "date"}]}
+        lookalike = {"type": "command", "command": "echo mcp-nap wrap-new"}
+        before = self.write_settings(json.dumps({"hooks": {
+            "SessionStart": [{"matcher": "startup", "hooks": [lookalike]}, other],
+            "Stop": [other]}, "model": "opus"}, indent=2) + "\n")
+        for flag in ("--wrap-new", "--remind", "--wrap-new"):
+            self.setup_command("--yes", flag)
+            groups = self.hooks()["SessionStart"]
+            self.assertEqual(groups[:2], [{"matcher": "startup", "hooks": [lookalike]}, other])
+            self.assertEqual(len(groups), 3)
+            self.assertEqual(self.hooks()["Stop"], [other])
+        self.setup_command("--yes", "--undo")
+        self.assertEqual(self.settings_bytes(), before)
+
+    def test_a_second_wrap_new_changes_nothing(self):
+        self.setup_command("--yes", "--wrap-new")
+        before = self.settings_bytes()
+        self.assertIn("Claude Code hook  %s\n  already on\n" % self.settings,
+                      self.setup_command("--yes", "--wrap-new"))
+        self.assertEqual((self.settings_bytes(), self.saved()), (before, []))
+
+    def test_wrap_new_typed_by_hand_counts_as_on(self):
+        for command in ("uvx mcp-nap wrap-new", "/opt/bin/mcp-nap wrap-new",
+                        "uvx mcp-nap@0.5.0 wrap-new"):
+            with self.subTest(command):
+                before = self.write_settings(json.dumps({"hooks": {"SessionStart": [
+                    {"matcher": "startup", "hooks": [{"type": "command", "command": command}]}]}}))
+                self.assertIn("already on", self.setup_command("--yes", "--wrap-new"))
+                self.assertEqual(self.settings_bytes(), before)
+
+    def test_undo_takes_out_both_kinds_of_hook_and_no_other(self):
+        mine = [{"type": "command", "command": command} for command in (
+            "echo mcp-nap wrap-new", "wrap-new", "/opt/not-mcp-nap wrap-new",
+            "mcp-nap wrap files")]
+        ours = [{"type": "command", "command": "mcp-nap remind"},
+                {"type": "command", "command": "uvx mcp-nap wrap-new"},
+                {"type": "command", "command": "/x/mcp-nap", "args": ["wrap-new"], "timeout": 60}]
+        self.write_settings(json.dumps({"hooks": {"SessionStart": [
+            {"matcher": "startup", "hooks": mine + ours}]}}))
+        shown = self.setup_command("--yes", "--undo")
+        self.assertIn("Claude Code hook  %s\n  turned off\n" % self.settings, shown)
+        self.assertIn("hook off: %s" % self.settings, shown.splitlines())
+        self.assertEqual(self.hooks(), {"SessionStart": [{"matcher": "startup", "hooks": mine}]})
+
+    def test_wrap_new_without_a_terminal_or_yes_writes_nothing(self):
+        shown = self.setup_command("--wrap-new")
+        self.assertIn(self.settings, shown)
+        self.assertIn("Nothing changed yet. To go ahead: mcp-nap setup --wrap-new --yes",
+                      shown.splitlines())
+        self.assertFalse(os.path.exists(self.settings))
+
+    def test_flags_that_contradict_each_other_are_named_and_nothing_happens(self):
+        with open(self.config, "rb") as f:
+            before = f.read()
+        for flags in (["--wrap-new", "--remind"], ["--wrap-new", "--undo"]):
+            with self.subTest(flags=flags):
+                run = self.nap("setup", *flags, "--yes")
+                self.assertNotEqual(run.returncode, 0)
+                self.assertRegex(run.stderr, r"^mcp-nap: .*\n$")
+                for flag in flags:
+                    self.assertIn(flag, run.stderr)
+                self.assertFalse(os.path.exists(self.settings))
+                with open(self.config, "rb") as f:
+                    self.assertEqual(f.read(), before)
+
+    @unittest.skipIf(os.name == "nt", "no pty on Windows")
+    def test_enter_and_yes_turn_wrapping_on(self):
+        self.setup_command("--yes")
+        for answer in ("\n", "y\n", "yes\n"):
+            with self.subTest(answer=answer):
+                self.assertIn(self.QUESTION, self.at_a_terminal(answer))
+                self.assertEqual(self.commands(), ["wrap-new"])
+                self.setup_command("--undo", "--yes")
+                self.setup_command("--yes")
+
+    @unittest.skipIf(os.name == "nt", "no pty on Windows")
+    def test_closed_input_and_any_other_answer_leave_it_off(self):
+        self.setup_command("--yes")
+        # Ctrl-D: the read gets 0 bytes.
+        for answer in ("\x04", "n\n", "no\n", "nope\n"):
+            with self.subTest(answer=answer):
+                self.assertIn(self.QUESTION, self.at_a_terminal(answer))
+                self.assertFalse(os.path.exists(self.settings))
+
+    @unittest.skipIf(os.name == "nt", "no pty on Windows")
+    def test_an_old_reminder_is_replaced_on_yes_and_kept_on_no(self):
+        self.setup_command("--yes", "--remind")
+        before = self.settings_bytes()
+        for answer in ("n\n", "\x04"):
+            with self.subTest(answer=answer):
+                self.assertIn(self.QUESTION, self.at_a_terminal(answer))
+                self.assertEqual(self.settings_bytes(), before)
+        self.at_a_terminal("\n")
+        self.assertEqual(self.commands(), ["wrap-new"])
+        self.assertNotIn(self.QUESTION, self.at_a_terminal(""))
 
     def test_without_a_terminal_or_yes_nothing_is_written(self):
         shown = self.setup_command("--remind")
@@ -1931,6 +3022,8 @@ class SetupReminder(unittest.TestCase):
                     self.assertIn("--", json.load(f)["mcpServers"]["files"]["args"])
                 self.assertIn("left %s as it is" % self.settings,
                               self.setup_command("--yes", "--undo"))
+                self.assertIn("left %s as it is" % self.settings,
+                              self.setup_command("--yes", "--wrap-new"))
                 self.assertEqual((self.settings_bytes(), self.saved()), (before, []))
 
     def test_it_follows_claude_config_dir(self):
@@ -1969,6 +3062,7 @@ class SetupReminder(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "no pty on Windows")
     def test_a_hook_added_while_it_asks_is_not_added_twice(self):
         import pty
+        import select
         self.setup_command("--yes")
         ours, theirs = pty.openpty()
         self.addCleanup(os.close, ours)
@@ -1976,9 +3070,12 @@ class SetupReminder(unittest.TestCase):
         os.close(theirs)
         self.addCleanup(asking.communicate)
         seen = b""
-        while not seen.endswith(b"[y/N] "):
+        while not seen.endswith(b"[Y/n] "):
+            if not select.select([asking.stdout], [], [], 30)[0]:
+                asking.kill()
+                self.fail(seen)
             seen += os.read(asking.stdout.fileno(), 65536) or self.fail(seen)
-        self.setup_command("--yes", "--remind")
+        self.setup_command("--yes", "--wrap-new")
         os.write(ours, b"y\n")
         asking.communicate(timeout=30)
         self.assertEqual(asking.returncode, 0)
@@ -1990,13 +3087,13 @@ class SetupReminder(unittest.TestCase):
         self.assertRegex(run.stderr, r"^mcp-nap: .*--remind.*\n$")
 
     @unittest.skipIf(os.name == "nt", "no pty on Windows")
-    def test_it_is_its_own_question_and_no_by_default(self):
-        shown = self.at_a_terminal("y\n\n")
+    def test_it_is_its_own_question_and_yes_by_default(self):
+        shown = self.at_a_terminal("y\n\x04")
         self.assertLess(shown.index("Go ahead?"), shown.index(self.QUESTION))
         self.assertIn("wrapped: files", shown)
         self.assertFalse(os.path.exists(self.settings))
-        # Every server is wrapped by now, and it can still be turned on.
-        shown = self.at_a_terminal("y\n")
+        # Every server is wrapped by now, and Enter still turns it on.
+        shown = self.at_a_terminal("\n")
         self.assertNotIn("Go ahead?", shown)
         self.assertIn(self.QUESTION, shown)
         self.assertIn("SessionStart", self.hooks())

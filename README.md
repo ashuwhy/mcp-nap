@@ -60,22 +60,28 @@ Set up mcp-nap for me: https://github.com/ashuwhy/mcp-nap
 It keeps my MCP servers asleep until one is needed, so they stop using my RAM.
 
 1. Run `uv tool install mcp-nap`. If I don't have uv, install it first from https://docs.astral.sh/uv. If mcp-nap is not found afterwards, run `uv tool update-shell` and open a new shell.
-2. Run `mcp-nap setup`. It only shows what would change. Show me that and ask if I want all of it. Never print any keys or env values, and don't edit the config files yourself.
-3. If I say yes, run `mcp-nap setup --yes`. If I want only some, run `mcp-nap wrap NAME...`, with `--client cursor` or `--client vscode` for those two.
+2. Run `mcp-nap setup`. It only shows what would change. Show me that and ask if I want all of it, and whether servers I add later should be wrapped automatically. Never print any keys or env values, and don't edit the config files yourself.
+3. If I want all of it, run `mcp-nap setup --wrap-new --yes` if I said yes to automatic wrapping, `mcp-nap setup --yes` if I didn't. If I want only some, run `mcp-nap wrap NAME...`, with `--client cursor` or `--client vscode` for those two. Automatic wrapping is turned on by `setup`, which wraps everything, so if I want both, run `mcp-nap setup --wrap-new --yes` and then `mcp-nap unwrap` the ones I left out.
 4. Tell me in simple words what changed, what I have to restart, and that `mcp-nap setup --undo` puts it all back.
 ```
 
 ### Added a server later?
 
-New servers are not wrapped by themselves. Run `mcp-nap setup` again: it wraps the new ones and leaves the rest as they are.
-
-Claude Code can remind you. `setup` asks about it, and the answer is no unless you say yes. To turn it on without the questions:
+`setup` asks `Wrap servers you add later automatically?` and Enter means yes. To turn it on without the questions:
 
 ```bash
-mcp-nap setup --remind --yes
+mcp-nap setup --wrap-new --yes
 ```
 
-That wraps what isn't wrapped yet and adds a `SessionStart` hook to `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`), after a backup. A new session then says so when a server was added since the last wrap, in any client you have wrapped before. The hook, `mcp-nap remind`, changes nothing, and stays quiet about servers you left out of `wrap`. `mcp-nap setup --undo` takes it out again. It needs Claude Code 2.1.139 or newer.
+That wraps what isn't wrapped yet and adds a `SessionStart` hook to `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`), after a backup. When a session starts, the hook runs `mcp-nap wrap-new`. It wraps the servers added since the last wrap, in any client you have wrapped before, and tells you which. The ones you left out of `wrap`, or unwrapped, stay as they are.
+
+In the session that does the wrapping, the first prompt waits, about 1.3 s for each new Claude Code server here. These servers get `--idle 0`, so each stays on after its first call. For the stop after 10 quiet minutes, wrap it again by hand (add `--client` for Cursor or VS Code):
+
+```bash
+mcp-nap unwrap X && mcp-nap wrap X
+```
+
+If you only want to be told, run `mcp-nap setup --remind --yes`. That hook, `mcp-nap remind`, says when a server isn't wrapped and changes nothing. `mcp-nap setup --undo` takes out either one. Both need Claude Code 2.1.139 or newer. Without a hook, run `mcp-nap setup` again after adding a server.
 
 ### One client or a few servers
 
@@ -193,7 +199,9 @@ mcp-nap setup --undo             # every client
 mcp-nap unwrap                   # Claude Code only, or --client cursor, --client vscode
 ```
 
-That puts every wrapped server back as it was, and `setup --undo` also turns the reminder off. Env edits you made to a wrapped entry after `wrap` are kept. Or quit the client and copy the backup back over the config. `wrap` printed its path; it sits next to the config as `.claude.json.mcp-nap-<date>-<time>` or `mcp.json.mcp-nap-<date>-<time>`.
+That puts every wrapped server back as it was, and `setup --undo` also takes the `SessionStart` hook out. Env edits you made to a wrapped entry after `wrap` are kept. Or quit the client and copy the backup back over the config. `wrap` printed its path; it sits next to the config as `.claude.json.mcp-nap-<date>-<time>` or `mcp.json.mcp-nap-<date>-<time>`.
+
+For Claude Code, changing a server means removing it and adding it back, so a run killed in between leaves it out of the config. mcp-nap notes which one, and the next `setup`, `wrap` or `unwrap` for Claude Code, or the next session start with the `wrap-new` hook, puts it back. The backup has it too.
 
 ## http and sse servers
 
@@ -206,7 +214,7 @@ They are left alone in every client. For Claude Code, mcp-nap edits the config t
 - `--client cursor` and `--client vscode` were run against the real apps on macOS only. Their tests pass on Linux and Windows too.
 - Stdio servers only.
 - Without `--client`, `wrap` needs the `claude` CLI on PATH.
-- Without `--client`, `wrap` and `unwrap` pass each server's entry, env values included, to `claude mcp add-json` as a command-line argument. For about a second per server, another user on the same machine can read it in `ps`.
+- For Claude Code, `wrap`, `unwrap`, `setup` and `wrap-new` pass each server's entry, env values included, to `claude mcp add-json` as a command-line argument. For about a second per server, another user on the same machine can read it in `ps`.
 
 ## Contributing
 
