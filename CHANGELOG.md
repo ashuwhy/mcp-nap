@@ -7,6 +7,7 @@
 - `setup` asks whether to wrap servers you add later by itself, and Enter is yes. `setup --wrap-new --yes` turns it on without questions, and `setup --undo` takes it out.
 - New `wrap-new` command, for a Claude Code hook, wraps the servers added since the last wrap and says which.
 - A run cut off while a Claude Code server was out of the config is healed: the next `setup`, `wrap`, `unwrap` or `wrap-new` puts it back.
+- 0.4.1 could lose a Claude Code server that `claude mcp add-json` refuses to take back, for its name, `env`, `timeout`, `alwaysLoad` or an empty command. Now `wrap` and `unwrap` leave it alone and say so.
 - Two runs editing the same config wait for each other.
 - Building from source needs Rust 1.89.
 

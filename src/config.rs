@@ -253,12 +253,14 @@ fn servers_in(backup: &Path, key: &str) -> Option<Entry> {
     serde_json::from_str(saved.get(key)?.get()).ok()
 }
 
-/// Claude Code 2.1.358 reads any name and env from its config and removes any server, but its
-/// `claude mcp add-json` refuses these, so one that was taken out could not go back in.
+/// Claude Code 2.1.358 removes any server, but its `claude mcp add-json` refuses these, so one
+/// that was taken out could not go back in.
 fn goes_back(name: &str, entry: &Value) -> bool {
-    let env_is_text =
-        entry.get("env").is_none_or(|env| env.as_object().is_some_and(|env| env.values().all(Value::is_string)));
-    env_is_text
+    let fits = |key: &str, takes: fn(&Value) -> bool| entry.get(key).is_none_or(takes);
+    fits("env", |env| env.as_object().is_some_and(|env| env.values().all(Value::is_string)))
+        && fits("command", |command| command != "")
+        && fits("timeout", |ms| ms.as_u64().is_some_and(|ms| (1..1 << 53).contains(&ms)))
+        && fits("alwaysLoad", Value::is_boolean)
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
         && !["claude-in-chrome", "computer-use", "workspace"].contains(&name)
 }
@@ -297,7 +299,9 @@ pub fn choose(command: &str, client: &Client, config: &Config, names: &[String],
         }
         let found = runner(&words);
         let changes = if wraps { found.is_none() } else { found.is_some_and(|(tool, _)| tool == "mcp-nap") };
-        if changes && client.name.is_none() && !goes_back(name, value) {
+        // 0.4.1 also wrapped an empty command, which cannot go back in as it was.
+        let blank = found.is_some_and(|(_, own)| own[0].is_empty());
+        if changes && client.name.is_none() && (blank || !goes_back(name, value)) {
             leave("`claude mcp add-json` would not take it back".into());
             continue;
         }

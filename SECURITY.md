@@ -35,5 +35,5 @@ They are in `~/.cache/mcp-nap`, or `$XDG_CACHE_HOME/mcp-nap`. On macOS and Linux
 
 ## Known exposure through `ps`
 
-- For Claude Code, `setup`, `wrap`, `unwrap` and `wrap-new` pass server entries, `env` values included, to `claude mcp add-json` as a command-line argument. For about a second per server, another user on the same machine can read it in `ps`. With the `wrap-new` hook on, that happens for each server it wraps, with nobody asked at that moment.
+- For Claude Code, `setup`, `wrap`, `unwrap` and `wrap-new` pass server entries, `env` values included, to `claude mcp add-json` as a command-line argument. For about a second per server, another user on the same machine can read it in `ps`. That goes for the servers it changes and for the stdio servers listed after them, which are added again to keep the order. With the `wrap-new` hook on, it happens with nobody asked at that moment.
 - A wrapped server's arguments are also on mcp-nap's own command line, for as long as it runs, asleep or not. A token passed in `args` shows there.
