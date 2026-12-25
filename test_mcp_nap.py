@@ -1903,6 +1903,8 @@ class SetupReminder(unittest.TestCase):
             "echo mcp-nap remind", "mcp-nap doctor", "remind", "/opt/not-mcp-nap remind")]
         ours = [{"type": "command", "command": command} for command in (
             "mcp-nap remind", "/home/me/.local/bin/mcp-nap remind", "uvx mcp-nap remind",
+            "uvx mcp-nap@0.4.0 remind", "uvx mcp-nap@latest remind",
+            "'/opt/nap tools/mcp-nap' remind", '"/Users/o\'brien/bin/mcp-nap" remind',
             '"C:\\Program Files\\nap\\mcp-nap.exe" remind')]
         self.write_settings(json.dumps({"hooks": {
             "SessionStart": [{"matcher": "startup", "hooks": mine[:2] + ours + mine[2:]},
@@ -1955,6 +1957,32 @@ class SetupReminder(unittest.TestCase):
         self.assertTrue(os.path.islink(self.settings))
         self.assertEqual(os.stat(tracked).st_mode & 0o777, 0o644)
         self.assertIn("SessionStart", self.hooks())
+
+    @unittest.skipIf(os.name == "nt", "symlinks need admin on Windows")
+    def test_a_link_to_a_missing_file_is_left_alone(self):
+        os.mkdir(os.path.dirname(self.settings))
+        os.symlink(os.path.join(self.home, "not-cloned-yet.json"), self.settings)
+        self.assertIn("left %s as it is" % self.settings, self.setup_command("--yes", "--remind"))
+        self.assertTrue(os.path.islink(self.settings))
+        self.assertEqual(self.saved(), [])
+
+    @unittest.skipIf(os.name == "nt", "no pty on Windows")
+    def test_a_hook_added_while_it_asks_is_not_added_twice(self):
+        import pty
+        self.setup_command("--yes")
+        ours, theirs = pty.openpty()
+        self.addCleanup(os.close, ours)
+        asking = subprocess.Popen([NAP, "setup"], env=self.env, stdin=theirs, stdout=subprocess.PIPE)
+        os.close(theirs)
+        self.addCleanup(asking.communicate)
+        seen = b""
+        while not seen.endswith(b"[y/N] "):
+            seen += os.read(asking.stdout.fileno(), 65536) or self.fail(seen)
+        self.setup_command("--yes", "--remind")
+        os.write(ours, b"y\n")
+        asking.communicate(timeout=30)
+        self.assertEqual(asking.returncode, 0)
+        self.assertEqual(len(self.hooks()["SessionStart"]), 1)
 
     def test_remind_and_undo_do_not_go_together(self):
         run = self.nap("setup", "--undo", "--remind")

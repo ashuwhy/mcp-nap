@@ -599,6 +599,9 @@ impl Settings {
     fn load() -> Result<Settings, String> {
         let path = Settings::path();
         let text = match fs::read_to_string(&path) {
+            Err(_) if path.is_symlink() && !path.exists() => {
+                return Err(format!("left {} as it is: it links to a file that is not there", path.display()));
+            }
             Err(err) if err.kind() == io::ErrorKind::NotFound => "{}\n".into(),
             read => read.map_err(|err| format!("could not read {}: {err}", path.display()))?,
         };
@@ -620,6 +623,9 @@ impl Settings {
 
     /// Adds a hook that has nap run remind, or without nap takes every such hook out.
     fn set_remind(mut self, nap: Option<&str>) -> Result<(), String> {
+        if self.remind() == nap.is_some() {
+            return Ok(()); // another setup got here while this one was asking
+        }
         let layout = Layout::of(&self.text, &self.whole);
         let mut hooks = match self.whole.get_mut("hooks").map(Value::take) {
             Some(Value::Object(hooks)) => hooks,
@@ -670,14 +676,18 @@ impl Settings {
 /// Whether a hook is mcp-nap remind, as setup writes it or as one line for a shell.
 fn runs_remind(hook: &Value) -> bool {
     let Some(command) = hook["command"].as_str() else { return false };
-    let words = match hook["args"].as_array() {
-        Some(args) => {
-            std::iter::once(command).chain(args.iter().filter_map(Value::as_str)).map(String::from).collect()
-        }
-        None => split(command),
+    let ours = |words: Vec<String>| {
+        let own = if words.first().is_some_and(|word| stem(word) == "uvx") { &words[1..] } else { &words };
+        // uvx takes mcp-nap@0.4.0 as well.
+        matches!(own, [nap, remind] if stem(nap).split('@').next() == Some("mcp-nap") && remind == "remind")
     };
-    let own = if words.first().is_some_and(|word| stem(word) == "uvx") { &words[1..] } else { &words };
-    matches!(own, [nap, remind] if stem(nap) == "mcp-nap" && remind == "remind")
+    match hook["args"].as_array() {
+        Some(args) => {
+            ours(std::iter::once(command).chain(args.iter().filter_map(Value::as_str)).map(String::from).collect())
+        }
+        // split knows double quotes only, and a path in those can hold an apostrophe.
+        None => ours(split(command)) || ours(split(&command.replace('\'', "\""))),
+    }
 }
 
 fn ask(question: &str) -> bool {
