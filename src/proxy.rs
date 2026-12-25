@@ -242,13 +242,9 @@ fn members(object_text: &str) -> &str {
 
 impl Nap {
     fn new(name: &str, command: Vec<String>, idle: u64, reauth: Option<String>) -> Nap {
-        let cache_home = std::env::var_os("XDG_CACHE_HOME").filter(|dir| !dir.is_empty());
-        let folder = cache_home.map_or_else(|| home().join(".cache"), PathBuf::from).join("mcp-nap");
+        let folder = cache_folder();
         let name = name.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
-        // FNV-1a, because the hasher in std may change with the Rust release.
-        let hash = json!(command).to_string().bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-        });
+        let hash = fnv(&json!(command).to_string());
         let cache_path = folder.join(format!("{name}-{hash:016x}.json"));
         let cache = read_cache(&cache_path, &command).or_else(|| {
             // Up to 0.3.0 all commands with the same name shared this one.
@@ -929,8 +925,20 @@ fn refusal(error: Option<&&RawValue>) -> String {
     )
 }
 
+pub fn cache_folder() -> PathBuf {
+    let cache_home = std::env::var_os("XDG_CACHE_HOME").filter(|dir| !dir.is_empty());
+    cache_home.map_or_else(|| home().join(".cache"), PathBuf::from).join("mcp-nap")
+}
+
+/// FNV-1a, because the hasher in std may change with the Rust release.
+pub fn fnv(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
 /// 0.1.x left this folder readable by others.
-fn private_folder(folder: &Path) -> io::Result<()> {
+pub fn private_folder(folder: &Path) -> io::Result<()> {
     fs::create_dir_all(folder)?;
     #[cfg(unix)]
     fs::set_permissions(folder, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;

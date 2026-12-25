@@ -1,19 +1,20 @@
 //! Edits the clients' configs so their servers run through mcp-nap, and puts them back.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::{self, IsTerminal, Write};
+use std::fs::{self, File};
+use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde::Serialize;
 use serde_json::ser::{PrettyFormatter, Serializer};
 use serde_json::value::RawValue;
-use serde_json::{Map, Value, json};
+use serde_json::{Deserializer, Map, Value, json};
 
 use crate::doctor::{printable, split, stem};
 use crate::look;
-use crate::process::{find, home, on_path};
+use crate::process::{cut_loose, find, home, on_path};
+use crate::proxy::{cache_folder, fnv, private_folder};
 use crate::{option, seconds};
 
 type Entry = Map<String, Value>;
@@ -54,7 +55,8 @@ pub const VSCODE: Client = Client {
 };
 
 fn set(variable: &str) -> Option<PathBuf> {
-    std::env::var_os(variable).filter(|v| !v.is_empty()).map(PathBuf::from)
+    // Made absolute, because the record of a cut-off edit is read from other folders too.
+    std::env::var_os(variable).filter(|v| !v.is_empty()).map(|v| std::path::absolute(&v).unwrap_or(v.into()))
 }
 
 impl Client {
@@ -181,16 +183,20 @@ fn text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// How a config should start mcp-nap: the path it was started by, not the one that is a link
-/// to, since an upgrade may move that.
-fn own_command() -> Vec<String> {
+/// The path mcp-nap was started by, not the one that is a link to, since an upgrade may move that.
+fn own_path() -> PathBuf {
     let started_as = std::env::args_os().next().map(PathBuf::from).unwrap_or_default();
     let named = if started_as.components().count() > 1 {
         std::path::absolute(&started_as).ok()
     } else {
         on_path(&text(&started_as))
     };
-    let own = named.filter(|path| path.is_file()).or_else(|| std::env::current_exe().ok()).unwrap_or(started_as);
+    named.filter(|path| path.is_file()).or_else(|| std::env::current_exe().ok()).unwrap_or(started_as)
+}
+
+/// How a config should start mcp-nap.
+fn own_command() -> Vec<String> {
+    let own = own_path();
     if in_uv_cache(&own) {
         return vec![on_path("uvx").map_or("uvx".into(), |uvx| text(&uvx)), "mcp-nap".into()];
     }
@@ -238,12 +244,23 @@ fn saved_servers(path: &Path, key: &str) -> Vec<Entry> {
         .map(|file| file.path())
         .collect();
     backups.sort();
-    let servers = |backup: &PathBuf| {
-        let text = fs::read_to_string(backup).ok()?;
-        let saved: BTreeMap<String, &RawValue> = serde_json::from_str(&text).ok()?;
-        serde_json::from_str(saved.get(key)?.get()).ok()
-    };
-    backups.iter().rev().filter_map(servers).collect()
+    backups.iter().rev().filter_map(|backup| servers_in(backup, key)).collect()
+}
+
+fn servers_in(backup: &Path, key: &str) -> Option<Entry> {
+    let text = fs::read_to_string(backup).ok()?;
+    let saved: BTreeMap<String, &RawValue> = serde_json::from_str(&text).ok()?;
+    serde_json::from_str(saved.get(key)?.get()).ok()
+}
+
+/// Claude Code 2.1.358 reads any name and env from its config and removes any server, but its
+/// `claude mcp add-json` refuses these, so one that was taken out could not go back in.
+fn goes_back(name: &str, entry: &Value) -> bool {
+    let env_is_text =
+        entry.get("env").is_none_or(|env| env.as_object().is_some_and(|env| env.values().all(Value::is_string)));
+    env_is_text
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+        && !["claude-in-chrome", "computer-use", "workspace"].contains(&name)
 }
 
 /// The new entry of every server that wrap or unwrap would change, and why it would leave the
@@ -278,7 +295,13 @@ pub fn choose(command: &str, client: &Client, config: &Config, names: &[String],
             leave("sandboxed, and the sandbox would not let mcp-nap write its cache".into());
             continue;
         }
-        match runner(&words) {
+        let found = runner(&words);
+        let changes = if wraps { found.is_none() } else { found.is_some_and(|(tool, _)| tool == "mcp-nap") };
+        if changes && client.name.is_none() && !goes_back(name, value) {
+            leave("`claude mcp add-json` would not take it back".into());
+            continue;
+        }
+        match found {
             Some((tool, _)) if wraps => leave(format!("already runs through {tool}")),
             None if wraps => {
                 let browser = idle.is_none() && holds_browser(&words);
@@ -311,7 +334,19 @@ pub fn rewrite(command: &str, mut args: Vec<String>) -> Result<(), String> {
     let dry_run = args.iter().any(|arg| arg == "--dry-run");
     args.retain(|arg| arg != "--dry-run");
     refuse_options(command, &args)?;
-    let config = load(&client)?;
+    // Held to the end, so that of two runs at once the second finds what the first one did.
+    let mut record = if dry_run { None } else { open_record(&client, true).filter(|file| file.lock().is_ok()) };
+    let mut config = load(&client)?;
+    if client.name.is_none() {
+        if dry_run {
+            if let Some(name) = would_put_back(&mut config) {
+                say(&format!("would put back {name}: an earlier run was cut off"));
+            }
+        } else if let Some((name, _)) = put_back(&mut record, &config)?.out {
+            say(&format!("put back {name}: an earlier run was cut off"));
+            config = load(&client)?;
+        }
+    }
     let missing: Vec<&str> =
         args.iter().filter(|name| !config.servers.contains_key(*name)).map(String::as_str).collect();
     if !missing.is_empty() {
@@ -334,10 +369,7 @@ pub fn rewrite(command: &str, mut args: Vec<String>) -> Result<(), String> {
         say(&format!("would {command}: {changed}"));
         return Ok(());
     }
-    let claude = on_path("claude");
-    if client.name.is_none() && claude.is_none() {
-        return Err("no `claude` on PATH; it edits the config so live sessions don't clobber it".into());
-    }
+    let claude = if client.name.is_none() { Some(find_claude()?) } else { None };
     let backup = back_up(&config.path)?;
     let mut notes = Vec::new();
     if !choice.browsers.is_empty() {
@@ -346,8 +378,10 @@ pub fn rewrite(command: &str, mut args: Vec<String>) -> Result<(), String> {
             choice.browsers.join(", ")
         ));
     }
-    match claude.filter(|_| client.name.is_none()) {
-        Some(claude) => notes.extend(edit_through_claude(&claude, &config, &choice, &backup)?),
+    match claude {
+        Some(claude) => {
+            notes.extend(edit_through_claude(&claude, command, &config, &choice, &backup, &mut record)?);
+        }
         None => notes.extend(edit_file(&client, config, choice)?),
     }
     say(&format!("{command}ped: {changed}"));
@@ -375,54 +409,176 @@ fn save(path: &Path, layout: &Layout, whole: &Entry, mode: Option<u32>) -> Resul
     }))
 }
 
+fn find_claude() -> Result<PathBuf, String> {
+    on_path("claude")
+        .ok_or_else(|| "no `claude` on PATH; it edits the config so live sessions don't clobber it".into())
+}
+
+fn claude_mcp(claude: &Path, args: &[&str], stdin: Stdio) -> Result<(), String> {
+    let done = Command::new(claude)
+        .args(["mcp", args[0], "-s", "user"])
+        .args(&args[1..])
+        .stdin(stdin)
+        .output()
+        .map_err(|err| format!("could not run {}: {err}", claude.display()))?;
+    if done.status.success() {
+        return Ok(());
+    }
+    let said = if done.stderr.is_empty() { done.stdout } else { done.stderr };
+    Err(String::from_utf8_lossy(&said).trim().to_owned())
+}
+
 /// remove + add-json moves a server to the end, so re-adding every stdio server from the first
 /// change on keeps the order. http and sse servers are never removed: remove also deletes their
 /// OAuth tokens.
-fn edit_through_claude(claude: &Path, config: &Config, choice: &Choice, backup: &Path) -> Result<Option<String>, String> {
-    let mcp = |args: &[&str]| -> Result<(), String> {
-        let done = Command::new(claude)
-            .args(["mcp", args[0], "-s", "user"])
-            .args(&args[1..])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|err| format!("could not run {}: {err}", claude.display()))?;
-        if done.status.success() {
-            return Ok(());
-        }
-        let said = if done.stderr.is_empty() { done.stdout } else { done.stderr };
-        Err(String::from_utf8_lossy(&said).trim().to_owned())
-    };
+fn edit_through_claude(
+    claude: &Path,
+    command: &str,
+    config: &Config,
+    choice: &Choice,
+    backup: &Path,
+    record: &mut Option<File>,
+) -> Result<Option<String>, String> {
     let changed = |name: &str| choice.changed.iter().find(|(known, _)| known == name).map(|(_, new)| new);
-    let from_first = config.servers.iter().skip_while(|(name, _)| changed(name).is_none());
-    let mut passed = Vec::new();
-    let mut first = "";
-    for (name, old) in from_first {
-        if first.is_empty() {
-            first = name;
-        }
+    let from_first: Vec<(&String, &Value)> =
+        config.servers.iter().skip_while(|(name, _)| changed(name).is_none()).collect();
+    let (mut logins, mut refused) = (Vec::new(), Vec::new());
+    for (at, &(name, old)) in from_first.iter().enumerate() {
         if stdio_words(old).is_none() {
-            passed.push(name.as_str());
+            logins.push(name.as_str());
             continue;
         }
-        let new = changed(name).unwrap_or(old);
-        mcp(&["remove", name])?;
-        if let Err(err) = mcp(&["add-json", name, &new.to_string()]) {
-            let restored = mcp(&["add-json", name, &old.to_string()]);
-            let outcome = if restored.is_ok() { "put the old entry back" } else { "and the old entry is gone" };
+        if !goes_back(name, old) {
+            refused.push(name.as_str());
+            continue;
+        }
+        // Only for wrap: after a cut-off unwrap, wrap-new would wrap what was just unwrapped.
+        let left: Vec<&String> = from_first[at..]
+            .iter()
+            .filter(|(name, _)| command == "wrap" && changed(name).is_some())
+            .map(|(name, _)| *name)
+            .collect();
+        write_record(record, &json!({ "backup": text(backup), "out": name, "left": left }).to_string())
+            .map_err(|err| format!("could not note which server is being moved, so {name} was not: {err}"))?;
+        // With the record as its stdin a remove keeps it locked, even when this run is killed.
+        // The next one could otherwise see the server still there just before it goes. Windows
+        // unlocks a file with the program that locked it.
+        let held = record.as_ref().filter(|_| cfg!(unix)).and_then(|file| file.try_clone().ok());
+        let new = changed(name).unwrap_or(old).to_string();
+        let failed = match claude_mcp(claude, &["remove", name], held.map_or_else(Stdio::null, Stdio::from)) {
+            Err(err) => Some(("remove", err)),
+            Ok(()) => claude_mcp(claude, &["add-json", name, &new], Stdio::null()).err().map(|err| ("add-json", err)),
+        };
+        if let Some((step, err)) = failed {
+            let restored = restore(claude, name, old).is_ok();
+            if restored {
+                let _ = write_record(record, "");
+                if step == "remove" {
+                    return Err(err);
+                }
+            }
+            let outcome = if restored { "put the old entry back" } else { "and the old entry is gone" };
             return Err(format!(
-                "claude mcp add-json {name} failed, {outcome}: {err}\nThe file before this run is {}",
+                "claude mcp {step} {name} failed, {outcome}: {err}\nThe file before this run is {}",
                 backup.display()
             ));
         }
     }
-    Ok((!passed.is_empty()).then(|| {
+    let _ = write_record(record, "");
+    let mut why = Vec::new();
+    if !logins.is_empty() {
+        why.push(format!("{} cannot be removed and re-added without losing its login", logins.join(", ")));
+    }
+    if !refused.is_empty() {
+        why.push(format!("`claude mcp add-json` would not take {} back", refused.join(", ")));
+    }
+    Ok((!why.is_empty()).then(|| {
         format!(
-            "note: the servers after {first} in {} changed order, because {} cannot be removed and \
-             re-added without losing its login. The order does not change how Claude Code runs them.",
+            "note: the servers after {} in {} changed order, because {}. The order does not change \
+             how Claude Code runs them.",
+            from_first[0].0,
             config.path.display(),
-            passed.join(", ")
+            why.join(" and ")
         )
     }))
+}
+
+/// Adds a server's old entry again. That it is there already will do too.
+fn restore(claude: &Path, name: &str, old: &Value) -> Result<(), String> {
+    let added = claude_mcp(claude, &["add-json", name, &old.to_string()], Stdio::null());
+    let there = || load(&CLAUDE).is_ok_and(|now| now.servers.contains_key(name));
+    added.or_else(|err| if there() { Ok(()) } else { Err(err) })
+}
+
+/// The file that runs which edit the same config lock, to take turns. While Claude Code's
+/// servers are taken out and added again it also says which one is out and which backup has it,
+/// so that the next run can put it back if this one is cut off. It never holds an entry, since
+/// entries hold keys.
+fn open_record(client: &Client, create: bool) -> Option<File> {
+    let folder = cache_folder();
+    if create {
+        private_folder(&folder).ok()?;
+    }
+    let mut options = File::options();
+    options.read(true).write(true).create(create).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(folder.join(format!("edit-{:016x}.lock", fnv(&text(&client.path()))))).ok()
+}
+
+/// Cuts the file to length last: killed in between, it still starts with one whole record.
+fn write_record(record: &mut Option<File>, text: &str) -> io::Result<()> {
+    let Some(file) = record else { return Ok(()) };
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(text.as_bytes())?;
+    file.set_len(text.len() as u64)
+}
+
+/// What a run that was cut off left behind.
+#[derive(Default)]
+struct CutOff {
+    /// The server that is missing from the config since, and its entry.
+    out: Option<(String, Value)>,
+    /// The servers it had still to wrap.
+    left: Vec<String>,
+    backup: String,
+}
+
+fn cut_off(record: &mut File, config: &Config) -> Option<CutOff> {
+    let mut text = String::new();
+    record.read_to_string(&mut text).ok()?;
+    let saved: Value = Deserializer::from_str(&text).into_iter().next()?.ok()?;
+    let backup = saved["backup"].as_str()?.to_owned();
+    let out = saved["out"].as_str().filter(|name| !config.servers.contains_key(*name));
+    let out = out.and_then(|name| Some((name.into(), servers_in(Path::new(&backup), CLAUDE.key)?.remove(name)?)));
+    let left = saved["left"].as_array()?.iter().filter_map(Value::as_str).map(String::from).collect();
+    Some(CutOff { out, left, backup })
+}
+
+/// Puts back the server a run that was cut off left out of Claude Code's config. For a record
+/// that is locked.
+fn put_back(record: &mut Option<File>, config: &Config) -> Result<CutOff, String> {
+    let Some(found) = record.as_mut().and_then(|file| cut_off(file, config)) else {
+        return Ok(CutOff::default());
+    };
+    if let Some((name, entry)) = &found.out {
+        restore(&find_claude()?, name, entry).map_err(|err| {
+            format!(
+                "could not put back {name}: {err}\nAn earlier run was cut off and left it out. Its entry is in {}",
+                found.backup
+            )
+        })?;
+    }
+    let _ = write_record(record, "");
+    Ok(found)
+}
+
+/// Adds the server put_back would to config, and to nothing on disk.
+fn would_put_back(config: &mut Config) -> Option<String> {
+    let mut record = open_record(&CLAUDE, false).filter(|file| file.try_lock().is_ok())?;
+    let (name, entry) = cut_off(&mut record, config)?.out?;
+    config.servers.insert(name.clone(), entry);
+    Some(name)
 }
 
 fn refuse_options(command: &str, args: &[String]) -> Result<(), String> {
@@ -584,7 +740,10 @@ pub fn replace_file(path: &Path, text: &str, mode: Option<u32>) -> io::Result<()
     written
 }
 
-/// Claude Code's settings.json, where the hook that runs remind goes.
+/// The commands of mcp-nap that a Claude Code hook can run at the start of a session.
+const HOOKS: [&str; 2] = ["wrap-new", "remind"];
+
+/// Claude Code's settings.json, where such a hook goes.
 struct Settings {
     path: PathBuf,
     text: String,
@@ -615,15 +774,18 @@ impl Settings {
         Ok(Settings { path, text, whole })
     }
 
-    fn remind(&self) -> bool {
+    /// Which of HOOKS are on.
+    fn on(&self) -> Vec<&'static str> {
         let groups = self.whole.get("hooks").and_then(|hooks| hooks["SessionStart"].as_array());
-        let mut hooks = groups.into_iter().flatten().filter_map(|group| group["hooks"].as_array()).flatten();
-        hooks.any(runs_remind)
+        let hooks = groups.into_iter().flatten().filter_map(|group| group["hooks"].as_array()).flatten();
+        let ours: Vec<&str> = hooks.filter_map(hook_runs).collect();
+        HOOKS.into_iter().filter(|command| ours.contains(command)).collect()
     }
 
-    /// Adds a hook that has nap run remind, or without nap takes every such hook out.
-    fn set_remind(mut self, nap: Option<&str>) -> Result<(), String> {
-        if self.remind() == nap.is_some() {
+    /// Has nap run wanted at the start of a session, and nothing else of HOOKS.
+    fn set_hook(mut self, wanted: Option<&str>, nap: &str) -> Result<(), String> {
+        let on = self.on();
+        if on.iter().copied().eq(wanted) {
             return Ok(()); // another setup got here while this one was asking
         }
         let layout = Layout::of(&self.text, &self.whole);
@@ -635,17 +797,20 @@ impl Settings {
             Some(Value::Array(groups)) => groups,
             _ => Vec::new(),
         };
-        if let Some(nap) = nap {
+        groups.retain_mut(|group| {
+            let Some(hooks) = group.get_mut("hooks").and_then(Value::as_array_mut) else { return true };
+            let before = hooks.len();
+            hooks.retain(|hook| hook_runs(hook).is_none_or(|command| Some(command) == wanted));
+            hooks.len() == before || !hooks.is_empty()
+        });
+        if let Some(command) = wanted.filter(|command| !on.contains(command)) {
             // args keeps the path away from a shell: Git Bash would eat a Windows path's backslashes.
-            let hook = json!({ "type": "command", "command": nap, "args": ["remind"] });
+            let mut hook = json!({ "type": "command", "command": nap, "args": [command] });
+            if command == "wrap-new" {
+                // It runs claude, and the first prompt waits for it.
+                hook["timeout"] = 60.into();
+            }
             groups.push(json!({ "matcher": "startup", "hooks": [hook] }));
-        } else {
-            groups.retain_mut(|group| {
-                let Some(hooks) = group.get_mut("hooks").and_then(Value::as_array_mut) else { return true };
-                let before = hooks.len();
-                hooks.retain(|hook| !runs_remind(hook));
-                hooks.len() == before || !hooks.is_empty()
-            });
         }
         // insert keeps the place of a key that is there, so the file keeps its order.
         if groups.is_empty() {
@@ -667,47 +832,62 @@ impl Settings {
             Some(0o600)
         };
         let note = save(&self.path, &layout, &self.whole, mode)?;
-        say(&format!("reminder {}: {}", if nap.is_some() { "on" } else { "off" }, self.path.display()));
+        let state = match wanted {
+            Some("wrap-new") => "automatic wrapping on",
+            Some(_) => "reminder on",
+            None => "hook off",
+        };
+        say(&format!("{state}: {}", self.path.display()));
         note.iter().for_each(|note| say(note));
         Ok(())
     }
 }
 
-/// Whether a hook is mcp-nap remind, as setup writes it or as one line for a shell.
-fn runs_remind(hook: &Value) -> bool {
-    let Some(command) = hook["command"].as_str() else { return false };
+/// Which of HOOKS a hook runs, as setup writes it or as one line for a shell.
+fn hook_runs(hook: &Value) -> Option<&'static str> {
+    let command = hook["command"].as_str()?;
     let ours = |words: Vec<String>| {
         let own = if words.first().is_some_and(|word| stem(word) == "uvx") { &words[1..] } else { &words };
+        let [nap, runs] = own else { return None };
         // uvx takes mcp-nap@0.4.0 as well.
-        matches!(own, [nap, remind] if stem(nap).split('@').next() == Some("mcp-nap") && remind == "remind")
+        let is_nap = stem(nap).split('@').next() == Some("mcp-nap");
+        HOOKS.into_iter().find(|command| is_nap && command == runs)
     };
     match hook["args"].as_array() {
         Some(args) => {
             ours(std::iter::once(command).chain(args.iter().filter_map(Value::as_str)).map(String::from).collect())
         }
         // split knows double quotes only, and a path in those can hold an apostrophe.
-        None => ours(split(command)) || ours(split(&command.replace('\'', "\""))),
+        None => ours(split(command)).or_else(|| ours(split(&command.replace('\'', "\"")))),
     }
 }
 
-fn ask(question: &str) -> bool {
-    let _ = write!(io::stdout(), "{question} [y/N] ");
+/// enter is what the Enter key alone means. A closed stdin is a no either way.
+fn ask(question: &str, enter: bool) -> bool {
+    let _ = write!(io::stdout(), "{question} {} ", if enter { "[Y/n]" } else { "[y/N]" });
     let _ = io::stdout().flush();
     let mut answer = String::new();
-    let _ = io::stdin().read_line(&mut answer);
-    matches!(answer.trim().to_lowercase().as_str(), "y" | "yes")
+    let read = io::stdin().read_line(&mut answer).unwrap_or(0);
+    match answer.trim().to_lowercase().as_str() {
+        "" => enter && read > 0,
+        answer => matches!(answer, "y" | "yes"),
+    }
 }
 
 /// wrap, or with --undo unwrap, for every client found here, after showing what changes. Also
-/// turns on the reminder for Claude Code when told to, and --undo turns it off.
+/// adds one of HOOKS to Claude Code when told to, and --undo takes both out.
 pub fn setup(args: Vec<String>) -> Result<(), String> {
     let has = |flag: &str| args.iter().any(|arg| arg == flag);
-    let (yes, undo, remind) = (has("--yes"), has("--undo"), has("--remind"));
-    let flags = ["--yes", "--undo", "--remind"];
+    let (yes, undo, wrap_new, remind) = (has("--yes"), has("--undo"), has("--wrap-new"), has("--remind"));
+    let flags = ["--yes", "--undo", "--wrap-new", "--remind"];
     let others: Vec<String> = args.into_iter().filter(|arg| !flags.contains(&arg.as_str())).collect();
     refuse_options("setup", &others)?;
-    if undo && remind {
-        return Err("setup --undo turns the reminder off too, so it does not go with --remind".into());
+    if wrap_new && remind {
+        return Err("setup takes --wrap-new or --remind, not both: a server that is wrapped needs no reminder".into());
+    }
+    let mut wanted = if wrap_new { Some("wrap-new") } else { remind.then_some("remind") };
+    if let Some(command) = wanted.filter(|_| undo) {
+        return Err(format!("setup --undo takes that hook out too, so it does not go with --{command}"));
     }
     if let Some(name) = others.first() {
         return Err(format!("setup takes every server; for {name} alone use `mcp-nap wrap {name}`, without --yes"));
@@ -717,8 +897,8 @@ pub fn setup(args: Vec<String>) -> Result<(), String> {
     let clients = [CLAUDE, CURSOR, VSCODE];
     let present: Vec<&Client> = clients.iter().filter(|client| client.path().exists()).collect();
     let settings = Settings::load();
-    let reminds = settings.as_ref().is_ok_and(Settings::remind);
-    if present.is_empty() && !(undo && reminds) {
+    let on = settings.as_ref().map_or(Vec::new(), Settings::on);
+    if present.is_empty() && (!undo || on.is_empty()) {
         say("No MCP client config found. Looked for:");
         clients.iter().for_each(|client| say(&format!("  {}", client.path().display())));
         return Ok(());
@@ -728,28 +908,32 @@ pub fn setup(args: Vec<String>) -> Result<(), String> {
     for client in present {
         say(&format!("{}  {}", client.title, client.path().display()));
         match load(client) {
-            Ok(config) => {
+            Ok(mut config) => {
+                let back = if client.name.is_none() { would_put_back(&mut config) } else { None };
                 let choice = choose(command, client, &config, &[], None);
                 any_wrapped |= config.servers.values().any(is_wrapped);
-                if show(&choice, undo) {
+                if show(&choice, undo, back.as_ref()) {
                     ready.push(client);
                 }
             }
             Err(why) => say(&format!("  {why}")),
         }
     }
-    let mut switch = if undo { reminds } else { remind && !reminds && settings.is_ok() };
-    if switch || remind || undo && settings.is_err() {
-        say(&format!("Claude Code reminder  {}", Settings::path().display()));
+    let mut switch = settings.is_ok() && (undo || wanted.is_some()) && !on.iter().copied().eq(wanted);
+    if switch || wanted.is_some() || undo && settings.is_err() {
+        say(&format!("Claude Code hook  {}", Settings::path().display()));
         match &settings {
             Err(why) => say(&format!("  {why}")),
             Ok(_) if undo => say("  turned off"),
-            Ok(_) if reminds => say("  already on"),
+            Ok(_) if !switch => say("  already on"),
+            Ok(_) if wrap_new => {
+                say("  a new session wraps the servers you added since, so they sleep until called");
+            }
             Ok(_) => say("  a new session says when a server was added and isn't wrapped"),
         }
     }
-    // remind keeps quiet until something is wrapped, and only Claude Code runs it.
-    let offer = !undo && !remind && !reminds && settings.is_ok()
+    // wrap-new keeps quiet until something is wrapped, and only Claude Code runs it.
+    let offer = !undo && wanted.is_none() && !on.contains(&"wrap-new") && settings.is_ok()
         && CLAUDE.path().exists() && (any_wrapped || !ready.is_empty());
     let terminal = io::stdin().is_terminal();
     let planned = switch || !ready.is_empty();
@@ -759,16 +943,17 @@ pub fn setup(args: Vec<String>) -> Result<(), String> {
     say("");
     if !yes {
         if !terminal {
-            let flag = if undo { " --undo" } else if remind { " --remind" } else { "" };
+            let flag = if undo { Some("undo") } else { wanted }.map_or(String::new(), |flag| format!(" --{flag}"));
             say(&format!("Nothing changed yet. To go ahead: mcp-nap setup{flag} --yes"));
             return Ok(());
         }
-        if planned && !ask("Go ahead? Each file is backed up first.") {
+        if planned && !ask("Go ahead? Each file is backed up first.", false) {
             say("Nothing changed.");
             return Ok(());
         }
-        if offer {
-            switch = ask("Remind you in Claude Code when a new server isn't wrapped?");
+        if offer && ask("Wrap servers you add later automatically?", true) {
+            wanted = Some("wrap-new");
+            switch = true;
         }
         if !planned && !switch {
             say("Nothing changed.");
@@ -783,7 +968,7 @@ pub fn setup(args: Vec<String>) -> Result<(), String> {
     }
     if switch {
         // Read again: an open session may have saved a setting since.
-        Settings::load()?.set_remind((!undo).then_some(nap[0].as_str()))?;
+        Settings::load()?.set_hook(wanted, &nap[0])?;
         say("");
     }
     for client in ready {
@@ -808,7 +993,7 @@ pub fn setup(args: Vec<String>) -> Result<(), String> {
     }
     let nap = if found { "mcp-nap".into() } else { nap.join(" ") };
     if offer && yes {
-        say(&format!("Claude Code can say when a new server isn't wrapped. To turn that on: {nap} setup --remind --yes"));
+        say(&format!("Claude Code can wrap new servers by itself. To turn that on: {nap} setup --wrap-new --yes"));
     }
     if switch || planned {
         say(&format!("To put it all back: {nap} setup --undo"));
@@ -816,22 +1001,28 @@ pub fn setup(args: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
+/// The servers added since the last wrap. One that a backup already has was left bare on
+/// purpose, unless it is one of left, which a run that was cut off had still to wrap.
+fn new_servers(client: &Client, left: &[String]) -> Vec<String> {
+    // This runs at every session start, so a config it cannot read is not worth a word.
+    let Ok(config) = load(client) else { return Vec::new() };
+    let saved = saved_servers(&config.path, client.key);
+    let in_use = !saved.is_empty() && config.servers.values().any(is_wrapped);
+    let is_new = |name: &String| in_use && !saved.iter().any(|servers| servers.contains_key(name));
+    let bare = choose("wrap", client, &config, &[], None).changed.into_iter().map(|(name, _)| name);
+    bare.filter(|name| left.contains(name) || is_new(name)).collect()
+}
+
 /// Names the servers added since the last wrap, as a Claude Code hook shows a message to the
-/// user, and changes nothing. One that a backup already has was left bare on purpose.
+/// user, and changes nothing.
 pub fn remind(args: Vec<String>) -> Result<(), String> {
     if let Some(extra) = args.first() {
         return Err(format!("remind takes no arguments, not {extra}"));
     }
     let mut new: Vec<String> = Vec::new();
     for client in [CLAUDE, CURSOR, VSCODE] {
-        // It runs at every session start, so a config it cannot read is not worth a word.
-        let Ok(config) = load(&client) else { continue };
-        let saved = saved_servers(&config.path, client.key);
-        if saved.is_empty() || !config.servers.values().any(is_wrapped) {
-            continue;
-        }
-        for (name, _) in choose("wrap", &client, &config, &[], None).changed {
-            if !new.contains(&name) && !saved.iter().any(|servers| servers.contains_key(&name)) {
+        for name in new_servers(&client, &[]) {
+            if !new.contains(&name) {
                 new.push(name);
             }
         }
@@ -845,14 +1036,102 @@ pub fn remind(args: Vec<String>) -> Result<(), String> {
         new.len(),
         printable(&new.join(", "))
     );
-    say(&serde_json::json!({ "systemMessage": message }).to_string());
+    say(&json!({ "systemMessage": message }).to_string());
     Ok(())
 }
 
-/// Prints one client's part of the plan. False when nothing in it would change.
-fn show(choice: &Choice, undo: bool) -> bool {
-    let names = choice.changed.iter().map(|(name, _)| name).chain(choice.left.iter().map(|(name, _)| name));
+/// Wraps the servers that remind would name, for the same hook, after putting back one that a
+/// run which was cut off had left out. Says what it did in the one line of JSON a hook may print.
+pub fn wrap_new(args: Vec<String>) -> Result<(), String> {
+    if let Some(extra) = args.first() {
+        return Err(format!("wrap-new takes no arguments, not {extra}"));
+    }
+    let mut parts = Vec::new();
+    for client in [CLAUDE, CURSOR, VSCODE] {
+        let mut left = Vec::new();
+        if client.name.is_none() {
+            let mut record = open_record(&client, false).filter(|file| file.lock().is_ok());
+            match load(&client).map_or(Ok(CutOff::default()), |config| put_back(&mut record, &config)) {
+                Ok(found) => {
+                    left = found.left;
+                    if let Some((name, _)) = found.out {
+                        let name = printable(&name);
+                        parts.push(format!("put back {name}, which a run that was cut off had left out"));
+                    }
+                }
+                Err(why) => {
+                    parts.push(format!("{}. To try again: mcp-nap setup", reason(&why)));
+                    continue;
+                }
+            }
+        }
+        let new = new_servers(&client, &left);
+        if new.is_empty() {
+            continue;
+        }
+        let of = if client.name.is_some() { format!("{} ", client.title) } else { String::new() };
+        let servers = format!("{} new {of}server{}", new.len(), if new.len() == 1 { "" } else { "s" });
+        let names = printable(&new.join(", "));
+        match wrap_cut_loose(&client, &new) {
+            Ok(false) => {}
+            Ok(true) => {
+                let sleep = if new.len() == 1 { "sleeps until it is" } else { "sleep until they are" };
+                let from = match client.name {
+                    None => "from the next session on".into(),
+                    Some(_) => format!("once {} restarts", client.title),
+                };
+                // Names come from a config that others may have written, and this gets pasted.
+                let plain = |name: &String| name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b));
+                let mut undo = if new.iter().all(plain) { new } else { vec!["NAME".into()] };
+                undo.extend(client.option());
+                let undo = undo.join(" ");
+                parts.push(format!("{servers} now {sleep} called ({names}), {from}. To undo: mcp-nap unwrap {undo}"));
+            }
+            Err(why) => parts.push(format!(
+                "could not wrap {servers} ({names}): {}. To try again: mcp-nap setup",
+                reason(&why)
+            )),
+        }
+    }
+    if !parts.is_empty() {
+        let message: Vec<String> = parts.iter().map(|part| format!("mcp-nap: {part}")).collect();
+        say(&json!({ "systemMessage": message.join("\n") }).to_string());
+    }
+    Ok(())
+}
+
+/// The first line of an error, to go inside a sentence.
+fn reason(why: &str) -> String {
+    let line = why.lines().next().unwrap_or_default();
+    let line = line.strip_prefix("mcp-nap: ").unwrap_or(line);
+    printable(line.strip_suffix('.').unwrap_or(line))
+}
+
+/// Runs wrap as a program that finishes even when Claude Code ends this one, since a server is
+/// out of the config for part of it. False when another session had wrapped them already.
+fn wrap_cut_loose(client: &Client, names: &[String]) -> Result<bool, String> {
+    let nap = own_path();
+    let mut wrap = Command::new(&nap);
+    wrap.arg("wrap").args(names).args(["--idle", "0"]).args(client.option()).stdin(Stdio::null());
+    let done = cut_loose(&mut wrap).output().map_err(|err| format!("could not run {}: {err}", nap.display()))?;
+    let printed = String::from_utf8_lossy(&done.stdout);
+    let has = |start: &str| printed.lines().any(|line| line.starts_with(start));
+    if has("wrapped: ") || has("nothing to wrap") {
+        return Ok(has("wrapped: "));
+    }
+    let said = String::from_utf8_lossy(&done.stderr).into_owned();
+    Err(if said.is_empty() { "it was stopped before it finished".into() } else { said })
+}
+
+/// Prints one client's part of the plan, with the server that goes back in first. False when
+/// nothing in it would change.
+fn show(choice: &Choice, undo: bool, back: Option<&String>) -> bool {
+    let left = || choice.left.iter().filter(|(name, _)| Some(name) != back);
+    let names = back.into_iter().chain(choice.changed.iter().map(|(name, _)| name)).chain(left().map(|(name, _)| name));
     let width = names.map(|name| name.chars().count()).max().unwrap_or(0);
+    if let Some(name) = back {
+        say(&format!("  {name:width$}  goes back in: an earlier run was cut off"));
+    }
     for (name, _) in &choice.changed {
         let fate = if undo {
             "back to its own command"
@@ -863,13 +1142,14 @@ fn show(choice: &Choice, undo: bool) -> bool {
         };
         say(&format!("  {name:width$}  {fate}"));
     }
-    for (name, why) in &choice.left {
+    for (name, why) in left() {
         say(&look::dim(&format!("  {name:width$}  left alone: {why}")));
     }
-    if choice.changed.is_empty() {
+    let changes = back.is_some() || !choice.changed.is_empty();
+    if !changes {
         say("  nothing to change");
     }
-    !choice.changed.is_empty()
+    changes
 }
 
 fn run(command: &mut Command) -> Result<(), String> {
@@ -916,6 +1196,19 @@ mod tests {
                 nap.iter().chain(&["files", "--idle", "0", "--", "npx", "-y"]).map(|w| w.to_string()).collect();
             assert_eq!(runner(&words), Some(("mcp-nap", &["npx".to_owned(), "-y".to_owned()][..])));
         }
+    }
+
+    #[test]
+    fn a_record_that_was_not_yet_cut_to_length_is_read() {
+        let path = std::env::temp_dir().join(format!("mcp-nap-record-{}", std::process::id()));
+        let older = r#"{"backup":"/b","out":"a-longer-name","left":["a-longer-name","web"]}"#;
+        let newer = r#"{"backup":"/b","out":"web","left":["web"]}"#;
+        fs::write(&path, format!("{newer}{}", &older[newer.len()..])).unwrap();
+        let servers = Map::from_iter([("web".into(), json!({"command": "web-mcp"}))]);
+        let config = Config { path: path.clone(), text: String::new(), whole: Map::new(), servers };
+        let found = cut_off(&mut File::open(&path).unwrap(), &config).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!((found.out, found.left), (None, vec!["web".to_owned()]));
     }
 
     #[test]
