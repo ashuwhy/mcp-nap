@@ -1291,6 +1291,12 @@ elif args[1] == "add-json":
         sys.exit("Invalid name " + args[4])
     if not all(isinstance(value, str) for value in entry.get("env", {}).values()):
         sys.exit("Invalid configuration: env values must be strings")
+    if entry.get("command") == "":
+        sys.exit("Invalid configuration: command: Command cannot be empty")
+    if "timeout" in entry and not (type(entry["timeout"]) is int and 0 < entry["timeout"] < 2**53):
+        sys.exit("Invalid configuration: timeout: expected int")
+    if not isinstance(entry.get("alwaysLoad", True), bool):
+        sys.exit("Invalid configuration: alwaysLoad: expected boolean")
     servers[args[4]] = entry
 else:
     sys.exit("unknown command")
@@ -2004,7 +2010,10 @@ class WrapNew(unittest.TestCase):
 
     REFUSED = {"a.b": {"type": "stdio", "command": "dot-mcp", "args": ["-v"]},
                "my notes": {"command": "notes-mcp"},
-               "ported": {"command": "port-mcp", "env": {"PORT": 3000}}}
+               "ported": {"command": "port-mcp", "env": {"PORT": 3000}},
+               "timed": {"command": "slow-mcp", "timeout": "5000"},
+               "eager": {"command": "eager-mcp", "alwaysLoad": "true"},
+               "blank": {"command": "", "args": ["-v"]}}
 
     def left_alone(self, name):
         return "left %s alone: `claude mcp add-json` would not take it back" % name
@@ -2039,14 +2048,39 @@ class WrapNew(unittest.TestCase):
                     self.assertEqual(list(self.servers()), [name, "first", "late"])
                 self.assertNotIn(name, [call[4] for call in self.claude_calls()[calls:]])
 
+    def test_only_a_timeout_or_always_load_that_claude_takes_is_wrapped(self):
+        taken = [{"timeout": 1}, {"timeout": 2**53 - 1}, {"alwaysLoad": True}, {"alwaysLoad": False}]
+        refused = [{"timeout": value} for value in (0, -1, 1.5, 2**53, None, True)]
+        refused += [{"alwaysLoad": value} for value in (None, 1)]
+        servers = {"s%d" % i: {"command": "notes-mcp", **extra}
+                   for i, extra in enumerate(taken + refused)}
+        self.write_config(servers)
+        run = self.nap("wrap", "--idle", "0")
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+        names = list(servers)
+        self.assertIn("wrapped: " + ", ".join(names[:len(taken)]), run.stdout.splitlines())
+        after = self.servers()
+        for name, extra in zip(names, taken):
+            self.assert_napping(after[name], name, servers[name])
+            self.assertEqual({key: after[name][key] for key in extra}, extra)
+        for name in names[len(taken):]:
+            self.assertIn(self.left_alone(name), run.stdout.splitlines())
+            self.assertEqual(after[name], servers[name])
+
     def test_unwrap_leaves_a_wrapped_server_it_could_not_add_back(self):
-        entry = {"command": "mcp-nap", "args": ["a.b", "--", "dot-mcp"]}
-        self.write_config({"a.b": entry})
+        def napping(name, command="dot-mcp", **extra):
+            return {"command": "mcp-nap", "args": [name, "--", command], **extra}
+
+        # 0.4.1 wrapped a server with an empty command, which add-json took.
+        refused = {"a.b": napping("a.b"), "timed": napping("timed", timeout="5000"),
+                   "eager": napping("eager", alwaysLoad="true"), "blank": napping("blank", "")}
+        self.write_config({**refused, "notes": napping("notes")})
         run = self.nap("unwrap")
         self.assertEqual((run.returncode, run.stderr), (0, ""))
-        self.assertIn(self.left_alone("a.b"), run.stdout.splitlines())
-        self.assertEqual(self.servers(), {"a.b": entry})
-        self.assertEqual(self.claude_calls(), [])
+        for name in refused:
+            self.assertIn(self.left_alone(name), run.stdout.splitlines())
+        self.assertEqual(self.servers(), {**refused, "notes": {"command": "dot-mcp", "args": []}})
+        self.assertEqual({call[4] for call in self.claude_calls()}, {"notes"})
 
     def test_wrap_new_says_nothing_about_a_server_claude_could_not_add_back(self):
         self.wrapped_once()

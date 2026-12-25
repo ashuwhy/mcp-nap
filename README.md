@@ -121,6 +121,12 @@ Every session starts every stdio server and keeps it until the session ends, so 
 
 > Restart open Claude Code sessions to pick this up.
 
+Changing a server there means removing it and adding it back, so one that `claude mcp add-json` would refuse is left alone, and `wrap` says which. In Claude Code 2.1.358 that is:
+
+- a name with anything but letters, digits, `-` and `_`, or one of the reserved names `claude-in-chrome`, `computer-use` and `workspace`
+- an empty command, or an `env` value that isn't a string
+- a `timeout` that isn't a whole number above 0, or an `alwaysLoad` that isn't `true` or `false`
+
 ### Cursor
 
 As soon as a signed-in window opens, Cursor starts every enabled server, before any chat, and keeps it until you quit. A second window or workspace can add more copies. `mcp-nap wrap --client cursor` edits `~/.cursor/mcp.json` (`%USERPROFILE%\.cursor\mcp.json` on Windows). Then:
@@ -199,9 +205,11 @@ mcp-nap setup --undo             # every client
 mcp-nap unwrap                   # Claude Code only, or --client cursor, --client vscode
 ```
 
-That puts every wrapped server back as it was, and `setup --undo` also takes the `SessionStart` hook out. Env edits you made to a wrapped entry after `wrap` are kept. Or quit the client and copy the backup back over the config. `wrap` printed its path; it sits next to the config as `.claude.json.mcp-nap-<date>-<time>` or `mcp.json.mcp-nap-<date>-<time>`.
+That gives every wrapped server its own command back, and `setup --undo` also takes the `SessionStart` hook out. Env edits you made to a wrapped entry after `wrap` are kept. Or quit the client and copy the backup back over the config. `wrap` printed its path; it sits next to the config as `.claude.json.mcp-nap-<date>-<time>` or `mcp.json.mcp-nap-<date>-<time>`.
 
 For Claude Code, changing a server means removing it and adding it back, so a run killed in between leaves it out of the config. mcp-nap notes which one, and the next `setup`, `wrap` or `unwrap` for Claude Code, or the next session start with the `wrap-new` hook, puts it back. The backup has it too.
+
+`claude mcp add-json` keeps only the keys Claude Code knows. If you wrote others into an entry by hand, such as `description` or `cwd`, they are gone after `wrap`, and `unwrap` doesn't bring them back. The backup has them.
 
 ## http and sse servers
 
