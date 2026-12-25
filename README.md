@@ -69,17 +69,13 @@ It keeps my MCP servers asleep until one is needed, so they stop using my RAM.
 
 New servers are not wrapped by themselves. Run `mcp-nap setup` again: it wraps the new ones and leaves the rest as they are.
 
-Claude Code can remind you. Add this to `~/.claude/settings.json`, next to any hooks you already have there:
+Claude Code can remind you. `setup` asks about it, and the answer is no unless you say yes. To turn it on without the questions:
 
-```json
-"hooks": {
-  "SessionStart": [
-    { "matcher": "startup", "hooks": [{ "type": "command", "command": "mcp-nap remind" }] }
-  ]
-}
+```bash
+mcp-nap setup --remind --yes
 ```
 
-A new session then says so when a server was added since the last wrap, in any client you have wrapped before. It changes nothing, and stays quiet about servers you left out of `wrap`.
+That wraps what isn't wrapped yet and adds a `SessionStart` hook to `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`), after a backup. A new session then says so when a server was added since the last wrap, in any client you have wrapped before. The hook, `mcp-nap remind`, changes nothing, and stays quiet about servers you left out of `wrap`. `mcp-nap setup --undo` takes it out again. It needs Claude Code 2.1.139 or newer.
 
 ### One client or a few servers
 
@@ -197,7 +193,7 @@ mcp-nap setup --undo             # every client
 mcp-nap unwrap                   # Claude Code only, or --client cursor, --client vscode
 ```
 
-That puts every wrapped server back as it was. Env edits you made to a wrapped entry after `wrap` are kept. Or quit the client and copy the backup back over the config. `wrap` printed its path; it sits next to the config as `.claude.json.mcp-nap-<date>-<time>` or `mcp.json.mcp-nap-<date>-<time>`.
+That puts every wrapped server back as it was, and `setup --undo` also turns the reminder off. Env edits you made to a wrapped entry after `wrap` are kept. Or quit the client and copy the backup back over the config. `wrap` printed its path; it sits next to the config as `.claude.json.mcp-nap-<date>-<time>` or `mcp.json.mcp-nap-<date>-<time>`.
 
 ## http and sse servers
 

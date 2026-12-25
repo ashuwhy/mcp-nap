@@ -284,14 +284,14 @@ fn base(word: &str) -> &str {
 }
 
 /// python for /usr/bin/python3.12, npx for C:\nodejs\npx.cmd.
-fn stem(word: &str) -> String {
+pub fn stem(word: &str) -> String {
     let name = base(word).to_lowercase();
     let name = name.strip_suffix(".exe").or(name.strip_suffix(".cmd")).unwrap_or(&name);
     name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.').to_owned()
 }
 
 /// Splits at spaces outside double quotes, which is how Windows keeps a path with spaces whole.
-fn split(line: &str) -> Vec<String> {
+pub fn split(line: &str) -> Vec<String> {
     let mut quoted = false;
     line.split(|c: char| {
         quoted ^= c == '"';

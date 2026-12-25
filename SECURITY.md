@@ -16,9 +16,10 @@ Only `setup`, `wrap` and `unwrap` change these. `doctor` and `remind` read them 
 
 - Claude Code: `~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json`, through `claude mcp`.
 - Cursor: `~/.cursor/mcp.json`.
+- The reminder: `settings.json` in `~/.claude`, or in `$CLAUDE_CONFIG_DIR`. Only `setup` changes it, to add the hook that runs `mcp-nap remind` when you say yes or pass `--remind`, and to take it out with `--undo`.
 - VS Code: the default profile's `mcp.json`, in `~/Library/Application Support/Code/User` on macOS, `%APPDATA%\Code\User` on Windows, and `$XDG_CONFIG_HOME/Code/User` or `~/.config/Code/User` on Linux.
 
-For Cursor and VS Code it writes a temporary file next to the config, readable only by you, gives it the config's permissions and moves it into place.
+For Cursor, VS Code and `settings.json` it writes a temporary file next to the config, readable only by you, gives it the config's permissions and moves it into place.
 
 ### Backups
 

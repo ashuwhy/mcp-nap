@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.4.1 - 2026-12-25
+
+- `setup` asks whether Claude Code should remind you when a new server isn't wrapped, and adds the hook to `settings.json` on yes. `setup --remind --yes` does it without questions, and `setup --undo` takes it out.
+
 ## 0.4.0 - 2026-12-25
 
 - New `doctor` command lists the MCP servers running now, how many copies, and the memory they hold. It changes nothing.

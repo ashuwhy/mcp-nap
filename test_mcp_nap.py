@@ -1788,6 +1788,207 @@ class Remind(unittest.TestCase):
         self.assertEqual(self.remind(), "")
 
 
+class SetupReminder(unittest.TestCase):
+    """The Claude Code hook that setup puts in settings.json, and takes out again."""
+
+    write_config = WrapUnwrap.write_config
+    nap = WrapUnwrap.nap
+    QUESTION = "Remind you in Claude Code when a new server isn't wrapped? [y/N]"
+
+    def setUp(self):
+        WrapUnwrap.setUp(self)
+        self.settings = os.path.join(self.home, ".claude", "settings.json")
+        self.write_config({"files": {"command": "npx", "args": ["-y", "@scope/files"]}})
+
+    def write_settings(self, text):
+        os.makedirs(os.path.dirname(self.settings), exist_ok=True)
+        with open(self.settings, "wb") as f:
+            f.write(text.encode())
+        return text.encode()
+
+    def settings_bytes(self):
+        with open(self.settings, "rb") as f:
+            return f.read()
+
+    def hooks(self):
+        return json.loads(self.settings_bytes())["hooks"]
+
+    def saved(self):
+        """What is next to settings.json besides itself."""
+        return sorted(set(os.listdir(os.path.dirname(self.settings))) - {"settings.json"})
+
+    def setup_command(self, *args):
+        run = self.nap("setup", *args)
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+        return run.stdout
+
+    def at_a_terminal(self, answers, *args):
+        """Runs setup with a terminal for input, and types answers."""
+        import pty
+        ours, theirs = pty.openpty()
+        self.addCleanup(os.close, ours)
+        os.write(ours, answers.encode())
+        run = subprocess.run([NAP, "setup", *args], env=self.env, stdin=theirs,
+                             capture_output=True, text=True, timeout=60)
+        os.close(theirs)
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+        return run.stdout
+
+    def test_remind_adds_a_hook_that_runs(self):
+        self.setup_command("--yes", "--remind")
+        [group] = self.hooks()["SessionStart"]
+        self.assertEqual(group["matcher"], "startup")
+        [hook] = group["hooks"]
+        # With args Claude Code starts the program itself, so no shell reads a Windows path.
+        self.assertEqual((hook["type"], hook["args"]), ("command", ["remind"]))
+        self.assertTrue(os.path.isabs(hook["command"]), hook)
+        with open(self.config) as f:
+            config = json.load(f)
+        config["mcpServers"]["new"] = {"command": "npx", "args": ["new"]}
+        with open(self.config, "w") as f:
+            json.dump(config, f)
+        run = subprocess.run([hook["command"], *hook["args"]], env=self.env, input="{}",
+                             capture_output=True, text=True, timeout=30)
+        self.assertIn("(new)", json.loads(run.stdout)["systemMessage"])
+
+    def test_yes_alone_only_says_how_to_turn_it_on(self):
+        for _ in ("wraps", "has nothing left to wrap"):
+            self.assertIn("setup --remind --yes", self.setup_command("--yes"))
+            self.assertFalse(os.path.exists(self.settings))
+        self.setup_command("--yes", "--remind")
+        self.assertNotIn("--remind", self.setup_command("--yes"))
+
+    def test_without_a_terminal_or_yes_nothing_is_written(self):
+        shown = self.setup_command("--remind")
+        self.assertIn(self.settings, shown)
+        self.assertIn("mcp-nap setup --remind --yes", shown)
+        self.assertFalse(os.path.exists(self.settings))
+        self.setup_command("--remind", "--yes")
+        before = self.settings_bytes()
+        self.assertIn("mcp-nap setup --undo --yes", self.setup_command("--undo"))
+        self.assertEqual(self.settings_bytes(), before)
+
+    def test_undo_gives_back_the_same_bytes(self):
+        other = {"matcher": "startup", "hooks": [{"type": "command", "command": "date"}]}
+        for label, settings, layout in (
+                ("no hooks", {"model": "opus", "theme": "dark"}, {"indent": 2}),
+                ("other events", {"hooks": {"Stop": [other]}, "z": 1.0}, {"indent": 4}),
+                ("other start hooks", {"hooks": {"SessionStart": [other], "Stop": []}, "a": "ü"},
+                 {"indent": "\t", "ensure_ascii": False})):
+            with self.subTest(label):
+                before = self.write_settings(json.dumps(settings, **layout) + "\n")
+                self.setup_command("--yes", "--remind")
+                self.assertEqual(len(self.hooks()["SessionStart"]),
+                                 len(settings.get("hooks", {}).get("SessionStart", [])) + 1)
+                self.assertEqual(self.settings_bytes()[-2:], b"}\n")
+                self.setup_command("--yes", "--undo")
+                self.assertEqual(self.settings_bytes(), before)
+
+    def test_the_first_backup_is_the_untouched_file(self):
+        before = self.write_settings('{\n  "env": {"KEY": "sk-1"}\n}')
+        self.setup_command("--yes", "--remind")
+        [backup] = self.saved()
+        self.assertTrue(backup.startswith("settings.json.mcp-nap-"), backup)
+        with open(os.path.join(os.path.dirname(self.settings), backup), "rb") as f:
+            self.assertEqual(f.read(), before)
+
+    def test_a_second_time_changes_nothing(self):
+        self.setup_command("--yes", "--remind")
+        before = self.settings_bytes()
+        self.assertIn("already on", self.setup_command("--yes", "--remind"))
+        self.assertEqual((self.settings_bytes(), self.saved()), (before, []))
+
+    def test_undo_takes_out_a_hook_added_by_hand_and_no_other(self):
+        mine = [{"type": "command", "command": command} for command in (
+            "echo mcp-nap remind", "mcp-nap doctor", "remind", "/opt/not-mcp-nap remind")]
+        ours = [{"type": "command", "command": command} for command in (
+            "mcp-nap remind", "/home/me/.local/bin/mcp-nap remind", "uvx mcp-nap remind",
+            '"C:\\Program Files\\nap\\mcp-nap.exe" remind')]
+        self.write_settings(json.dumps({"hooks": {
+            "SessionStart": [{"matcher": "startup", "hooks": mine[:2] + ours + mine[2:]},
+                             {"matcher": "startup", "hooks": ours[:1]}]}}))
+        self.assertIn("already on", self.setup_command("--yes", "--remind"))
+        self.setup_command("--yes", "--undo")
+        self.assertEqual(self.hooks(), {"SessionStart": [{"matcher": "startup", "hooks": mine}]})
+
+    def test_undo_finds_the_hook_with_no_server_left_to_unwrap(self):
+        self.setup_command("--yes", "--remind")
+        self.assertEqual(self.nap("unwrap").returncode, 0)
+        self.setup_command("--yes", "--undo")
+        self.assertNotIn(b"remind", self.settings_bytes())
+
+    def test_settings_it_cannot_edit_are_left_and_the_servers_still_wrapped(self):
+        for text in ('{\n  // mine\n  "model": "opus"\n}\n', "[]", '{"hooks": []}',
+                     '{"hooks": {"SessionStart": {}}}'):
+            with self.subTest(text):
+                self.write_config({"files": {"command": "npx", "args": ["files"]}})
+                before = self.write_settings(text)
+                self.assertIn("left %s as it is" % self.settings,
+                              self.setup_command("--yes", "--remind"))
+                with open(self.config) as f:
+                    self.assertIn("--", json.load(f)["mcpServers"]["files"]["args"])
+                self.assertIn("left %s as it is" % self.settings,
+                              self.setup_command("--yes", "--undo"))
+                self.assertEqual((self.settings_bytes(), self.saved()), (before, []))
+
+    def test_it_follows_claude_config_dir(self):
+        folder = os.path.join(self.home, "work")
+        os.mkdir(folder)
+        os.rename(self.config, os.path.join(folder, ".claude.json"))
+        self.env["CLAUDE_CONFIG_DIR"] = folder
+        self.setup_command("--yes", "--remind")
+        self.assertFalse(os.path.exists(self.settings))
+        self.settings = os.path.join(folder, "settings.json")
+        self.assertIn("SessionStart", self.hooks())
+
+    @unittest.skipIf(os.name == "nt", "file modes and symlinks")
+    def test_a_link_stays_a_link_and_modes_are_kept(self):
+        self.setup_command("--yes", "--remind")
+        self.assertEqual(os.stat(self.settings).st_mode & 0o777, 0o600)
+        os.remove(self.settings)
+        tracked = os.path.join(self.home, "dotfiles-settings.json")
+        with open(tracked, "w") as f:
+            f.write("{}\n")
+        os.chmod(tracked, 0o644)
+        os.symlink(tracked, self.settings)
+        self.setup_command("--yes", "--remind")
+        self.assertTrue(os.path.islink(self.settings))
+        self.assertEqual(os.stat(tracked).st_mode & 0o777, 0o644)
+        self.assertIn("SessionStart", self.hooks())
+
+    def test_remind_and_undo_do_not_go_together(self):
+        run = self.nap("setup", "--undo", "--remind")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertRegex(run.stderr, r"^mcp-nap: .*--remind.*\n$")
+
+    @unittest.skipIf(os.name == "nt", "no pty on Windows")
+    def test_it_is_its_own_question_and_no_by_default(self):
+        shown = self.at_a_terminal("y\n\n")
+        self.assertLess(shown.index("Go ahead?"), shown.index(self.QUESTION))
+        self.assertIn("wrapped: files", shown)
+        self.assertFalse(os.path.exists(self.settings))
+        # Every server is wrapped by now, and it can still be turned on.
+        shown = self.at_a_terminal("y\n")
+        self.assertNotIn("Go ahead?", shown)
+        self.assertIn(self.QUESTION, shown)
+        self.assertIn("SessionStart", self.hooks())
+        self.assertNotIn(self.QUESTION, self.at_a_terminal(""))
+
+    @unittest.skipIf(os.name == "nt", "no pty on Windows")
+    def test_it_is_not_asked_where_it_would_do_nothing(self):
+        self.assertNotIn(self.QUESTION, self.at_a_terminal("n\n"))
+        self.write_config({"remote": {"type": "http", "url": "https://mcp.example.com/mcp"}})
+        self.assertNotIn(self.QUESTION, self.at_a_terminal(""))
+        os.remove(self.config)
+        cursor = os.path.join(self.home, ".cursor", "mcp.json")
+        os.mkdir(os.path.dirname(cursor))
+        with open(cursor, "w") as f:
+            json.dump({"mcpServers": {"web": {"command": "npx", "args": ["web"]}}}, f)
+        shown = self.at_a_terminal("y\n")
+        self.assertIn("wrapped: web", shown)
+        self.assertNotIn(self.QUESTION, shown)
+
+
 class CursorWrap(unittest.TestCase):
     setUp = WrapUnwrap.setUp
     nap = WrapUnwrap.nap
