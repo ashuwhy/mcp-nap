@@ -5,6 +5,8 @@
   </picture>
 </h1>
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-ashuwhy-mcp-nap-026868ca/badge.svg)](https://www.tensorblock.co/mcp/servers/github-ashuwhy-mcp-nap-026868ca)
+
 Your MCP servers sleep until you call a tool.
 
 [![PyPI](https://img.shields.io/pypi/v/mcp-nap)](https://pypi.org/project/mcp-nap/)
