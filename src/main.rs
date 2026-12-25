@@ -15,7 +15,7 @@ mod proxy;
 use std::io::Write;
 
 const USAGE: &str = "\
-usage: mcp-nap setup [--undo] [--yes]
+usage: mcp-nap setup [--remind | --undo] [--yes]
        mcp-nap wrap [NAME...] [--idle SECONDS] [--client cursor|vscode] [--dry-run]
        mcp-nap unwrap [NAME...] [--client cursor|vscode] [--dry-run]
        mcp-nap doctor
@@ -24,7 +24,8 @@ usage: mcp-nap setup [--undo] [--yes]
 
 doctor lists the MCP servers running now and the memory they hold, and changes nothing.
 remind is for a Claude Code SessionStart hook: it names servers added since the last wrap.
-setup shows what it would wrap in Claude Code, Cursor and VS Code, and asks first.
+setup shows what it would wrap in Claude Code, Cursor and VS Code, and asks first. With
+--remind it also adds that hook to Claude Code's settings.json; --undo takes both back.
 --idle defaults to 600 seconds, or to 0 for a browser server; 0 never stops it. Without
 --client, wrap and unwrap edit Claude Code's user servers through `claude mcp`.";
 
