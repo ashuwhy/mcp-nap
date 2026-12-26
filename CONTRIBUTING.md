@@ -28,6 +28,6 @@ uv tool install --force --reinstall --refresh .
 
 ## Good places to start
 
-- Try `mcp-nap wrap` on Windows against a real Claude Code install and say what happened. That hasn't been done yet.
+- Wrap a server on Windows, call one of its tools from a signed-in Claude Code, and say what happened. So far only the config edits were tried there, without a login.
 - Run `python3 bench/measure.py` on Linux or Windows and post the output in an issue.
 - Try a client the README doesn't cover and write down what it starts, and when.
