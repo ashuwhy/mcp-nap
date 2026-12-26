@@ -218,7 +218,8 @@ They are left alone in every client. For Claude Code, mcp-nap edits the config t
 ## Limits
 
 - macOS, Linux and Windows, each on x86-64 and arm64. The numbers above are from macOS.
-- On Windows the tests pass. Not yet tried there: `wrap` against a real Claude Code install.
+- On Windows and Linux, `setup`, `wrap-new` and `setup --undo` were run against a real Claude Code 2.1.358 on x86-64: the native install on both, and npm's on Windows. It wasn't signed in, so no tool was called through it there.
+- On Windows, leaving Claude Code while the hook is still wrapping a new server can cut the wrap off. The server is then out of the config until the next session starts and the hook puts it back. On macOS and Linux the wrap finishes by itself.
 - `--client cursor` and `--client vscode` were run against the real apps on macOS only. Their tests pass on Linux and Windows too.
 - Stdio servers only.
 - Without `--client`, `wrap` needs the `claude` CLI on PATH.
