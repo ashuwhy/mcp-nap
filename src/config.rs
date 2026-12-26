@@ -1,6 +1,7 @@
 //! Edits the clients' configs so their servers run through mcp-nap, and puts them back.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -414,19 +415,29 @@ fn save(path: &Path, layout: &Layout, whole: &Entry, mode: Option<u32>) -> Resul
     }))
 }
 
-fn find_claude() -> Result<PathBuf, String> {
-    // It gets the keys, and a hook runs in the project folder: from a relative folder in PATH
-    // it could be a program of the project's own.
+/// PATH without its relative folders. `claude` gets the keys, and a hook runs in the project
+/// folder: from a relative one it could be a program of the project's own, or run on one.
+fn absolute_path() -> OsString {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let folders = std::env::split_paths(&path).filter(|folder| folder.is_absolute());
-    find("claude", &std::env::join_paths(folders).unwrap_or_default(), pathext().as_deref())
+    std::env::join_paths(folders).unwrap_or_default()
+}
+
+fn find_claude() -> Result<PathBuf, String> {
+    find("claude", &absolute_path(), pathext().as_deref())
         .ok_or_else(|| "no `claude` on PATH; it edits the config so live sessions don't clobber it".into())
 }
 
 fn claude_mcp(claude: &Path, args: &[&str], stdin: Stdio) -> Result<(), String> {
-    let done = Command::new(claude)
+    let mut command = Command::new(claude);
+    if cfg!(windows) {
+        // claude.cmd calls plain `node`, which cmd.exe looks for in the working directory first.
+        command.env("NoDefaultCurrentDirectoryInExePath", "1");
+    }
+    let done = command
         .args(["mcp", args[0], "-s", "user"])
         .args(&args[1..])
+        .env("PATH", absolute_path())
         .stdin(stdin)
         .output()
         .map_err(|err| format!("could not run {}: {err}", claude.display()))?;
