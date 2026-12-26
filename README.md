@@ -36,7 +36,7 @@ VS Code  no mcp.json
 
 Left by closed sessions: 2 copies, 380 MB
   playwright  pids 4121 5550
-Total: 9 copies, 1327 MB resident
+Total: 9 copies, 1327 MB
 ```
 
 `bare` runs without mcp-nap, `asleep` is a wrapper with no server under it, `awake` has one. It prints server names but never a command line or an env value, so you can paste it in an issue.
