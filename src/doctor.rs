@@ -108,7 +108,22 @@ fn process_table() -> Result<Table, String> {
     let mut ps = std::process::Command::new("/bin/ps");
     // In the C locale, which an app started from the Dock has, ps spells out every byte of ü.
     ps.env("LC_ALL", "en_US.UTF-8").args(["-axww", "-o", "pid=,ppid=,uid=,rss=,args="]);
-    Ok(ps_table(&output(&mut ps)?, unsafe { libc::geteuid() }))
+    let table = ps_table(&output(&mut ps)?, unsafe { libc::geteuid() });
+    #[cfg(target_os = "macos")]
+    let table = table
+        .into_iter()
+        .map(|(pid, proc)| (pid, Proc { kb: footprint(pid).unwrap_or(proc.kb), ..proc }))
+        .collect();
+    Ok(table)
+}
+
+/// The Memory column of Activity Monitor. ps only has the resident size, which leaves out what
+/// macOS compressed, often more than half of a server nobody calls. None for another user's process.
+#[cfg(target_os = "macos")]
+fn footprint(pid: u32) -> Option<u64> {
+    let mut usage: libc::rusage_info_v0 = unsafe { std::mem::zeroed() };
+    let failed = unsafe { libc::proc_pid_rusage(pid.try_into().ok()?, libc::RUSAGE_INFO_V0, (&raw mut usage).cast()) };
+    (failed == 0).then_some(usage.ri_phys_footprint / 1024)
 }
 
 #[cfg(windows)]
@@ -579,8 +594,13 @@ fn report(facts: &Facts) -> String {
     }
     let all: Vec<&Copy> = copies.iter().collect();
     if !all.is_empty() {
-        lines.push(format!("Total: {}, {} resident", count(&all), mb(&all)));
-        lines.push("  Pages that processes share count in each; compressed or swapped out memory is not in it.".into());
+        lines.push(format!("Total: {}, {}", count(&all), mb(&all)));
+        let counted = if cfg!(target_os = "macos") {
+            "As in Activity Monitor, compressed memory included."
+        } else {
+            "Resident memory: pages that processes share count in each, compressed or swapped out ones in none."
+        };
+        lines.push(format!("  {counted}"));
     }
     lines.push("Not counted: Claude Code plugins, and servers only in a project's own config file.".into());
     lines.push(String::new());
@@ -729,6 +749,30 @@ mod tests {
         let own = &table[&std::process::id()];
         assert_eq!(own.parent, std::os::unix::process::parent_id());
         assert!(own.kb > 0 && !own.line.is_empty());
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn memory_on_macos_is_the_footprint_and_not_the_resident_size() {
+        use std::os::fd::AsRawFd;
+        const MB: usize = 1 << 20;
+        // Pages of a mapped file are resident, but Activity Monitor leaves them out.
+        let path = std::env::temp_dir().join(format!("mcp-nap-mapped-{}", std::process::id()));
+        let file = fs::File::create_new(&path).unwrap();
+        file.set_len(256 * MB as u64).unwrap();
+        let file = fs::File::open(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let (read, shared) = (libc::PROT_READ, libc::MAP_SHARED);
+        let mapped = unsafe { libc::mmap(std::ptr::null_mut(), 256 * MB, read, shared, file.as_raw_fd(), 0) };
+        assert_ne!(mapped, libc::MAP_FAILED);
+        for at in (0..256 * MB).step_by(4096) {
+            unsafe { mapped.cast::<u8>().add(at).read_volatile() };
+        }
+        let written = std::hint::black_box(vec![1u8; 64 * MB]);
+        let kb = process_table().unwrap()[&std::process::id()].kb;
+        unsafe { libc::munmap(mapped, 256 * MB) };
+        drop(written);
+        assert!((64 << 10..256 << 10).contains(&kb), "{kb} kB");
     }
 
     #[test]
@@ -957,12 +1001,14 @@ Cursor  ~/a.json
 Left by closed sessions: 2 copies, 371 MB
   playwright  pids 4121 5550
 Under other apps: 1 copy, 186 MB
-Total: 7 copies, 656 MB resident
+Total: 7 copies, 656 MB
 ";
+        let note = if cfg!(target_os = "macos") { "As in Activity Monitor, compressed" } else { "Resident memory:" };
+        let expected = format!("{expected}  {note}");
         let squeezed = |text: &str| {
             text.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("\n")
         };
-        assert!(squeezed(&text).starts_with(&squeezed(expected)), "{text}");
+        assert!(squeezed(&text).starts_with(&squeezed(&expected)), "{text}");
         assert!(!text.contains("one-project") && !text.contains("77\n"), "{text}");
     }
 
