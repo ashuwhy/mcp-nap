@@ -2869,9 +2869,11 @@ class CutOff(unittest.TestCase):
         hook = self.hang_at("add-json", "notes", "wrap-new", start_new_session=True)
         self.assertNotIn("notes", self.servers())
         # By group and by parent id, SIGTERM first, as Claude Code 2.1.358 does it.
-        listed = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid="], check=True,
+        # Spelled the POSIX way: the ps of Alpine has no -x, and takes "pid=,ppid=" for one column.
+        listed = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid="], check=True,
                                 capture_output=True, text=True).stdout
         procs = [[int(word) for word in line.split()] for line in listed.splitlines()]
+        self.assertIn(hook.pid, [pid for pid, _, _ in procs])
         found = {hook.pid}
         while more := {pid for pid, parent, group in procs
                        if parent in found or group == hook.pid} - found:
