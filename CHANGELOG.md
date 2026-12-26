@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.2 - 2026-12-27
+
 - `doctor` on macOS counts memory the way Activity Monitor does. It used the resident size before, which leaves out what macOS has compressed, so idle servers read far too low.
 - The Playwright example for other clients in the README has `--idle 0`, and `--help` says that `wrap` and `setup` pick 0 for a browser server. In the direct form you set it yourself.
 
