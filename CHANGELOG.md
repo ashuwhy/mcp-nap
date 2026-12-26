@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.5.1 - 2026-12-26
+
+- Only the README changes. 0.5.0 was run against a real Claude Code on Windows and Linux, and the README says what that showed: on Windows, leaving Claude Code while a new server is being wrapped can cut the wrap off, and the next session puts the server back.
+
 ## 0.5.0 - 2026-12-26
 
 - `setup` asks whether to wrap servers you add later by itself, and Enter is yes. `setup --wrap-new --yes` turns it on without questions, and `setup --undo` takes it out.
