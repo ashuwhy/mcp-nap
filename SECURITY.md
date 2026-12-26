@@ -31,9 +31,9 @@ They are in `~/.cache/mcp-nap`, or `$XDG_CACHE_HOME/mcp-nap`. On macOS and Linux
 
 - `<name>-<hash>.json` is the cache, one for each command: the server's command and arguments, which can carry a token, and its `initialize`, tool, resource and prompt list replies. The entry's `env` is not written to it.
 - `<name>.log` is the server's stderr, so it holds whatever the server prints. It is emptied at a server start once it passes 1 MB. When a server exits or fails to start, its last lines go into the error your client shows.
-- `edit-<hash>.lock`, one for each config, keeps two runs from editing it at once. While Claude Code's config is being edited it also records the backup's path and server names, never an entry, so a later run can put back a server.
+- `edit-<hash>.lock`, one for each config, keeps two runs from editing it at once. While Claude Code's config is being edited it also records the backup's path and server names, never an entry, so a later run can put back a server. That run takes it only from a backup next to the config.
 
 ## Known exposure through `ps`
 
-- For Claude Code, `setup`, `wrap`, `unwrap` and `wrap-new` pass server entries, `env` values included, to `claude mcp add-json` as a command-line argument. For about a second per server, another user on the same machine can read it in `ps`. That goes for the servers it changes and for the stdio servers listed after them, which are added again to keep the order. With the `wrap-new` hook on, it happens with nobody asked at that moment.
+- For Claude Code, `setup`, `wrap`, `unwrap` and `wrap-new` pass server entries, `env` values included, to `claude mcp add-json` as a command-line argument. Usually for about a second per server, and longer while something else holds Claude Code's config, another user on the same machine can read it in `ps`. That goes for the servers it changes, for the stdio servers listed after them, which are added again to keep the order, and for one that a cut-off run left out and that is put back. With the `wrap-new` hook on, it happens with nobody asked at that moment.
 - A wrapped server's arguments are also on mcp-nap's own command line, for as long as it runs, asleep or not. A token passed in `args` shows there.

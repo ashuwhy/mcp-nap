@@ -9,6 +9,8 @@
 - A run cut off while a Claude Code server was out of the config is healed: the next `setup`, `wrap`, `unwrap` or `wrap-new` puts it back.
 - 0.4.1 could lose a Claude Code server that `claude mcp add-json` refuses to take back, for its name, `env`, `timeout`, `alwaysLoad` or an empty command. Now `wrap` and `unwrap` leave it alone and say so.
 - Two runs editing the same config wait for each other.
+- `setup` goes on to the other clients when one fails, and still ends with an error.
+- `claude` is only taken from absolute folders in PATH, so a project can't bring its own.
 - Building from source needs Rust 1.89.
 
 ## 0.4.1 - 2026-12-25

@@ -178,12 +178,12 @@ pub fn on_path(name: &str) -> Option<PathBuf> {
 }
 
 #[cfg(unix)]
-fn pathext() -> Option<String> {
+pub fn pathext() -> Option<String> {
     None
 }
 
 #[cfg(windows)]
-fn pathext() -> Option<String> {
+pub fn pathext() -> Option<String> {
     Some(std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into()))
 }
 
