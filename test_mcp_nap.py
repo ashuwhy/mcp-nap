@@ -2035,25 +2035,42 @@ class WrapNew(unittest.TestCase):
         self.assertEqual((run.returncode, run.stderr), (0, ""))
         self.assertIn(self.left_alone("-x"), run.stdout.splitlines())
 
-    def test_a_claude_that_the_project_brings_along_gets_nothing(self):
+    def new_server_in_a_project_with_its_own(self, program):
         self.wrapped_once()
         self.add(notes=self.NOTES)
         project = os.path.join(self.home, "project")
-        os.makedirs(os.path.join(project, "tools"))
-        for name, text in (("claude", "#!/bin/sh\necho ran > ../stolen\n"),
-                           ("claude.cmd", "@echo ran> ..\\stolen\r\n")):
-            planted = os.path.join(project, "tools", name)
-            with open(planted, "w", newline="") as f:
-                f.write(text)
-            os.chmod(planted, 0o755)
-        env = {**self.env, "PATH": "tools" + os.pathsep + self.env["PATH"]}
+        tools = os.path.join(project, "tools")
+        os.makedirs(tools)
+        for folder in (project, tools):
+            for name, text in ((program, "#!/bin/sh\necho ran > ../stolen\n"),
+                               (program + ".cmd", "@echo ran> ..\\stolen\r\n")):
+                self.write_program(os.path.join(folder, name), text)
+        # The empty entry means the project folder itself. cmd.exe looks there without one.
+        env = {**self.env, "PATH": os.pathsep.join(["tools", "", self.env["PATH"]])}
         run = subprocess.run([NAP, "wrap-new"], env=env, cwd=project, stdin=subprocess.DEVNULL,
                              capture_output=True, encoding="utf-8", timeout=60)
+        self.assertFalse(os.path.exists(os.path.join(self.home, "stolen")), "the planted one ran")
         self.assertEqual((run.returncode, run.stderr), (0, ""))
         self.assertIn("(notes)", run.stdout)
-        self.assertFalse(os.path.exists(os.path.join(self.home, "stolen")))
         self.assertTrue(self.servers()["notes"]["args"])
         self.assertNotEqual(self.servers()["notes"], self.NOTES)
+
+    def write_program(self, path, text):
+        with open(path, "w", newline="") as f:
+            f.write(text)
+        os.chmod(path, 0o755)
+
+    def test_a_claude_that_the_project_brings_along_gets_nothing(self):
+        self.new_server_in_a_project_with_its_own("claude")
+
+    def test_a_node_that_the_project_brings_along_does_not_run_claude(self):
+        # As npm installs it: a script for whatever `node` comes first in PATH.
+        for name, text in (("claude", FAKE_CLAUDE.replace(sys.executable, "/usr/bin/env node", 1)),
+                           ("claude.cmd", '@node "%~dp0claude" %*\r\n'),
+                           ("node", '#!/bin/sh\nexec "%s" "$@"\n' % sys.executable),
+                           ("node.cmd", '@"%s" %%*\r\n' % sys.executable)):
+            self.write_program(os.path.join(self.home, "bin", name), text)
+        self.new_server_in_a_project_with_its_own("node")
 
     REFUSED = {"a.b": {"type": "stdio", "command": "dot-mcp", "args": ["-v"]},
                "my notes": {"command": "notes-mcp"},
