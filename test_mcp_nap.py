@@ -1251,7 +1251,8 @@ class Help(unittest.TestCase):
                 self.assertEqual(run.returncode, 0, run.stderr)
                 self.assertIn("mcp-nap wrap", run.stdout)
                 self.assertIn("mcp-nap doctor", run.stdout)
-                self.assertIn("600", run.stdout)
+                self.assertIn("defaults to 600 seconds; wrap and setup use 0 for a browser",
+                              run.stdout)
 
     def test_bad_options_are_one_line_and_not_a_traceback(self):
         for args in (["wrap", "--idle"], ["wrap", "--idle", "soon"], ["wrap", "--idle", "-5"],

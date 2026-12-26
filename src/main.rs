@@ -28,8 +28,8 @@ wrap-new and remind are for a Claude Code SessionStart hook: wrap-new wraps the 
 since the last wrap, remind only names them. setup shows what it would wrap in Claude Code,
 Cursor and VS Code, and asks first. With --wrap-new or --remind it also adds that hook to
 Claude Code's settings.json; --undo takes it all back.
---idle defaults to 600 seconds, or to 0 for a browser server; 0 never stops it. Without
---client, wrap and unwrap edit Claude Code's user servers through `claude mcp`.";
+--idle defaults to 600 seconds; wrap and setup use 0 for a browser server. 0 never stops it.
+Without --client, wrap and unwrap edit Claude Code's user servers through `claude mcp`.";
 
 fn main() {
     let args: Vec<String> =

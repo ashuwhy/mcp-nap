@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The Playwright example for other clients in the README has `--idle 0`, and `--help` says that `wrap` and `setup` pick 0 for a browser server. In the direct form you set it yourself.
+
 ## 0.5.1 - 2026-12-26
 
 - Only the README changes. 0.5.0 was run against a real Claude Code on Windows and Linux, and the README says what that showed: on Windows, leaving Claude Code while a new server is being wrapped can cut the wrap off, and the next session puts the server back.

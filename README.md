@@ -158,9 +158,11 @@ mcp-nap is a plain stdio server, so any client that runs stdio servers can use i
 ```json
 "playwright": {
   "command": "mcp-nap",
-  "args": ["playwright", "--", "npx", "-y", "@playwright/mcp@latest"]
+  "args": ["playwright", "--idle", "0", "--", "npx", "-y", "@playwright/mcp@latest"]
 }
 ```
+
+`--idle 0` keeps the browser on between calls. `wrap` and `setup` add it for you, here you add it yourself.
 
 The first argument names the log and the cache, so give each server its own. If the client doesn't see your shell's PATH, use the full path that `command -v mcp-nap` prints. (`wrap` already writes the full path.)
 
