@@ -13,7 +13,7 @@ use serde_json::{Deserializer, Map, Value, json};
 
 use crate::doctor::{printable, split, stem};
 use crate::look;
-use crate::process::{cut_loose, find, home, on_path};
+use crate::process::{cut_loose, find, home, on_path, pathext};
 use crate::proxy::{cache_folder, fnv, private_folder};
 use crate::{option, seconds};
 
@@ -262,6 +262,7 @@ fn goes_back(name: &str, entry: &Value) -> bool {
         && fits("timeout", |ms| ms.as_u64().is_some_and(|ms| (1..1 << 53).contains(&ms)))
         && fits("alwaysLoad", Value::is_boolean)
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+        && !name.starts_with('-')
         && !["claude-in-chrome", "computer-use", "workspace"].contains(&name)
 }
 
@@ -414,7 +415,11 @@ fn save(path: &Path, layout: &Layout, whole: &Entry, mode: Option<u32>) -> Resul
 }
 
 fn find_claude() -> Result<PathBuf, String> {
-    on_path("claude")
+    // It gets the keys, and a hook runs in the project folder: from a relative folder in PATH
+    // it could be a program of the project's own.
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let folders = std::env::split_paths(&path).filter(|folder| folder.is_absolute());
+    find("claude", &std::env::join_paths(folders).unwrap_or_default(), pathext().as_deref())
         .ok_or_else(|| "no `claude` on PATH; it edits the config so live sessions don't clobber it".into())
 }
 
@@ -462,7 +467,8 @@ fn edit_through_claude(
             .filter(|(name, _)| command == "wrap" && changed(name).is_some())
             .map(|(name, _)| *name)
             .collect();
-        write_record(record, &json!({ "backup": text(backup), "out": name, "left": left }).to_string())
+        let note = |left: &[&String]| json!({ "backup": text(backup), "out": name, "left": left }).to_string();
+        write_record(record, &note(&left))
             .map_err(|err| format!("could not note which server is being moved, so {name} was not: {err}"))?;
         // With the record as its stdin a remove keeps it locked, even when this run is killed.
         // The next one could otherwise see the server still there just before it goes. Windows
@@ -480,6 +486,9 @@ fn edit_through_claude(
                 if step == "remove" {
                     return Err(err);
                 }
+            } else {
+                // Refused twice, so wrap-new must not take it out again once it is back.
+                let _ = write_record(record, &note(&[]));
             }
             let outcome = if restored { "put the old entry back" } else { "and the old entry is gone" };
             return Err(format!(
@@ -520,14 +529,19 @@ fn restore(claude: &Path, name: &str, old: &Value) -> Result<(), String> {
 /// entries hold keys.
 fn open_record(client: &Client, create: bool) -> Option<File> {
     let folder = cache_folder();
-    if create {
+    // Fails on a folder of another user, whose record is not to be trusted.
+    if create || folder.exists() {
         private_folder(&folder).ok()?;
     }
     let mut options = File::options();
     options.read(true).write(true).create(create).truncate(false);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(folder.join(format!("edit-{:016x}.lock", fnv(&text(&client.path()))))).ok()
+    options.open(record_path(client)).ok()
+}
+
+fn record_path(client: &Client) -> PathBuf {
+    cache_folder().join(format!("edit-{:016x}.lock", fnv(&text(&client.path()))))
 }
 
 /// Cuts the file to length last: killed in between, it still starts with one whole record.
@@ -552,7 +566,11 @@ fn cut_off(record: &mut File, config: &Config) -> Option<CutOff> {
     let mut text = String::new();
     record.read_to_string(&mut text).ok()?;
     let saved: Value = Deserializer::from_str(&text).into_iter().next()?.ok()?;
-    let backup = saved["backup"].as_str()?.to_owned();
+    // Only a backup next to the config: a server from any other file would be one that someone
+    // who can write to the cache folder alone gets Claude Code to start.
+    let beside = format!("{}.mcp-nap-", config.path.display());
+    let ours = |path: &&str| path.strip_prefix(&beside).is_some_and(|stamp| !stamp.contains(['/', '\\']));
+    let backup = saved["backup"].as_str().filter(ours)?.to_owned();
     let out = saved["out"].as_str().filter(|name| !config.servers.contains_key(*name));
     let out = out.and_then(|name| Some((name.into(), servers_in(Path::new(&backup), CLAUDE.key)?.remove(name)?)));
     let left = saved["left"].as_array()?.iter().filter_map(Value::as_str).map(String::from).collect();
@@ -566,10 +584,12 @@ fn put_back(record: &mut Option<File>, config: &Config) -> Result<CutOff, String
         return Ok(CutOff::default());
     };
     if let Some((name, entry)) = &found.out {
-        restore(&find_claude()?, name, entry).map_err(|err| {
+        find_claude().and_then(|claude| restore(&claude, name, entry)).map_err(|err| {
             format!(
-                "could not put back {name}: {err}\nAn earlier run was cut off and left it out. Its entry is in {}",
-                found.backup
+                "could not put back {name}: {err}\nAn earlier run left it out. Its entry is in {}\n\
+                 To go on without it, delete {}",
+                found.backup,
+                record_path(&CLAUDE).display()
             )
         })?;
     }
@@ -975,13 +995,18 @@ pub fn setup(args: Vec<String>) -> Result<(), String> {
         Settings::load()?.set_hook(wanted, &nap[0])?;
         say("");
     }
+    let mut failed = Vec::new();
     for client in ready {
-        if installed {
-            run(Command::new(&nap[0]).arg(command).args(client.option()))?;
+        let done = if installed {
+            run(Command::new(&nap[0]).arg(command).args(client.option()))
         } else {
-            rewrite(command, client.option())?;
-        }
+            rewrite(command, client.option())
+        };
+        failed.extend(done.err());
         say("");
+    }
+    if !failed.is_empty() {
+        return Err(failed.join("\n"));
     }
     if undo {
         return Ok(());
@@ -1069,7 +1094,9 @@ pub fn wrap_new(args: Vec<String>) -> Result<(), String> {
                 }
             }
         }
-        let new = new_servers(&client, &left);
+        let mut new = new_servers(&client, &left);
+        // wrap would take it for an option, and then wrap none of them.
+        new.retain(|name| !name.starts_with('-'));
         if new.is_empty() {
             continue;
         }
@@ -1205,11 +1232,11 @@ mod tests {
     #[test]
     fn a_record_that_was_not_yet_cut_to_length_is_read() {
         let path = std::env::temp_dir().join(format!("mcp-nap-record-{}", std::process::id()));
-        let older = r#"{"backup":"/b","out":"a-longer-name","left":["a-longer-name","web"]}"#;
-        let newer = r#"{"backup":"/b","out":"web","left":["web"]}"#;
+        let older = r#"{"backup":"/c.mcp-nap-1","out":"a-longer-name","left":["a-longer-name","web"]}"#;
+        let newer = r#"{"backup":"/c.mcp-nap-1","out":"web","left":["web"]}"#;
         fs::write(&path, format!("{newer}{}", &older[newer.len()..])).unwrap();
         let servers = Map::from_iter([("web".into(), json!({"command": "web-mcp"}))]);
-        let config = Config { path: path.clone(), text: String::new(), whole: Map::new(), servers };
+        let config = Config { path: "/c".into(), text: String::new(), whole: Map::new(), servers };
         let found = cut_off(&mut File::open(&path).unwrap(), &config).unwrap();
         fs::remove_file(path).unwrap();
         assert_eq!((found.out, found.left), (None, vec!["web".to_owned()]));

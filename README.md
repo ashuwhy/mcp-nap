@@ -123,7 +123,7 @@ Every session starts every stdio server and keeps it until the session ends, so 
 
 Changing a server there means removing it and adding it back, so one that `claude mcp add-json` would refuse is left alone, and `wrap` says which. In Claude Code 2.1.358 that is:
 
-- a name with anything but letters, digits, `-` and `_`, or one of the reserved names `claude-in-chrome`, `computer-use` and `workspace`
+- a name that starts with `-` or has anything but letters, digits, `-` and `_`, or one of the reserved names `claude-in-chrome`, `computer-use` and `workspace`
 - an empty command, or an `env` value that isn't a string
 - a `timeout` that isn't a whole number above 0, or an `alwaysLoad` that isn't `true` or `false`
 

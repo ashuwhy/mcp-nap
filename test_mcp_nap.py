@@ -1323,6 +1323,7 @@ def home_with_claude():
     env = {**os.environ, "HOME": tmp.name, "USERPROFILE": tmp.name,
            "APPDATA": os.path.join(tmp.name, "AppData", "Roaming"),
            "PATH": bin_dir + os.pathsep + os.environ["PATH"]}
+    env.pop("XDG_CACHE_HOME", None)
     env.pop("CLAUDE_CONFIG_DIR", None)
     env.pop("XDG_CONFIG_HOME", None)
     return tmp, env
@@ -2008,12 +2009,59 @@ class WrapNew(unittest.TestCase):
         self.wrapped_client_with_new("cursor", **{"a\x1b[2Jb": {"command": "a-mcp"}})
         self.assertEqual(self.message(), self.CURSOR_SAID % ("a?[2Jb", "NAME"))
 
+    def test_a_name_that_reads_as_an_option_does_not_keep_the_others_from_being_wrapped(self):
+        cursor = os.path.join(self.home, ".cursor", "mcp.json")
+        os.mkdir(os.path.dirname(cursor))
+
+        def in_cursor(**servers):
+            with open(cursor, "w") as f:
+                json.dump({"mcpServers": {"web": {"command": "web-mcp"}, **servers}}, f)
+        self.wrapped_once()
+        in_cursor()
+        self.assertEqual(self.nap("wrap", "--client", "cursor").returncode, 0)
+        with open(cursor) as f:
+            web = json.load(f)["mcpServers"]["web"]
+        in_cursor(web=web, **{"--dry-run": {"command": "dash-mcp"}, "good": {"command": "good-mcp"}})
+        self.add(**{"-x": {"command": "dash-mcp"}, "notes": self.NOTES})
+        said = self.message()
+        self.assertIn("1 new server now sleeps until it is called (notes)", said)
+        self.assertIn("1 new Cursor server now sleeps until it is called (good)", said)
+        self.assertEqual(self.servers()["-x"], {"command": "dash-mcp"})
+        with open(cursor) as f:
+            self.assertEqual(json.load(f)["mcpServers"]["--dry-run"], {"command": "dash-mcp"})
+        self.assertIsNone(self.message())
+        # `claude mcp remove -x` would not work either.
+        run = self.nap("wrap")
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+        self.assertIn(self.left_alone("-x"), run.stdout.splitlines())
+
+    def test_a_claude_that_the_project_brings_along_gets_nothing(self):
+        self.wrapped_once()
+        self.add(notes=self.NOTES)
+        project = os.path.join(self.home, "project")
+        os.makedirs(os.path.join(project, "tools"))
+        for name, text in (("claude", "#!/bin/sh\necho ran > ../stolen\n"),
+                           ("claude.cmd", "@echo ran> ..\\stolen\r\n")):
+            planted = os.path.join(project, "tools", name)
+            with open(planted, "w", newline="") as f:
+                f.write(text)
+            os.chmod(planted, 0o755)
+        env = {**self.env, "PATH": "tools" + os.pathsep + self.env["PATH"]}
+        run = subprocess.run([NAP, "wrap-new"], env=env, cwd=project, stdin=subprocess.DEVNULL,
+                             capture_output=True, encoding="utf-8", timeout=60)
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+        self.assertIn("(notes)", run.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.home, "stolen")))
+        self.assertTrue(self.servers()["notes"]["args"])
+        self.assertNotEqual(self.servers()["notes"], self.NOTES)
+
     REFUSED = {"a.b": {"type": "stdio", "command": "dot-mcp", "args": ["-v"]},
                "my notes": {"command": "notes-mcp"},
                "ported": {"command": "port-mcp", "env": {"PORT": 3000}},
                "timed": {"command": "slow-mcp", "timeout": "5000"},
                "eager": {"command": "eager-mcp", "alwaysLoad": "true"},
-               "blank": {"command": "", "args": ["-v"]}}
+               "blank": {"command": "", "args": ["-v"]},
+               "workspace": {"command": "reserved-mcp"}}
 
     def left_alone(self, name):
         return "left %s alone: `claude mcp add-json` would not take it back" % name
@@ -2383,6 +2431,14 @@ class CutOff(unittest.TestCase):
         self.cut("add-json", "notes", *(args or ("wrap",)))
         self.assertEqual(self.servers(), {"remote": self.REMOTE})
 
+    def notes_are_back(self):
+        """For polling a wrap at work: its claude may have written half the config, and Windows
+        lets nobody else read a locked file."""
+        try:
+            return "notes" in self.servers() and self.record() == b""
+        except (ValueError, PermissionError):
+            return False
+
     def added_back(self, since):
         """The entries handed to add-json after the first since calls."""
         return [(call[4], json.loads(call[5])) for call in self.claude_calls()[since:]
@@ -2619,8 +2675,74 @@ class CutOff(unittest.TestCase):
                          "mcp-nap: could not wrap 1 new server (notes): claude mcp add-json notes "
                          "failed, and the old entry is gone: boom. To try again: mcp-nap setup")
         self.assertNotIn("notes", self.servers())
-        self.assertEqual(self.message(), self.BACK_MESSAGE + "\n" + self.NEW_MESSAGE)
-        self.assert_napping(self.servers()["notes"], "notes", self.NOTES)
+        # Claude Code refused it twice, so it is not taken out a second time without being asked.
+        self.assertEqual(self.message(), self.BACK_MESSAGE)
+        self.assertEqual(self.servers()["notes"], self.NOTES)
+        self.assertIsNone(self.message())
+
+    def test_a_refused_server_put_back_by_hand_is_not_taken_out_again(self):
+        self.wrapped_once()
+        self.add(notes=self.NOTES)
+        self.cut_claude({"verb": "add-json", "name": "notes", "do": "fail", "times": 99})
+        self.assertIn("the old entry is gone", self.message())
+        self.add(notes=self.NOTES)
+        calls = self.claude_calls()
+        self.assertEqual((self.message(), self.message()), (None, None))
+        self.assertEqual((self.servers()["notes"], self.claude_calls()), (self.NOTES, calls))
+        self.assertEqual(self.record(), b"")
+
+    def test_a_refused_server_does_not_keep_undo_from_the_other_clients(self):
+        self.cut_off_notes()
+        record = self.record_path()
+        cursor = self.in_home(os.path.join(".cursor", "mcp.json"))
+        os.mkdir(os.path.dirname(cursor))
+        with open(cursor, "w") as f:
+            json.dump({"mcpServers": {"web": {"command": "web-mcp"}}}, f)
+        self.assertEqual(self.nap("wrap", "--client", "cursor").returncode, 0)
+        self.cut_claude({"verb": "add-json", "name": "notes", "do": "fail", "times": 99})
+        run = self.nap("setup", "--undo", "--yes")
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("could not put back notes: boom", run.stderr)
+        # The way out, for one that Claude Code never takes again.
+        self.assertIn("To go on without it, delete " + record, run.stderr)
+        with open(cursor) as f:
+            self.assertEqual(json.load(f), {"mcpServers": {"web": {"command": "web-mcp"}}})
+        os.remove(record)
+        run = self.nap("wrap")
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+
+    def test_without_claude_on_path_the_missing_server_is_still_named(self):
+        self.cut_off_notes()
+        record = self.record()
+        self.env["PATH"] = self.in_home("no-such-folder")
+        run = self.nap("wrap")
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("could not put back notes: no `claude` on PATH", run.stderr)
+        self.assertIn(self.backups()[0], run.stderr)
+        self.assertIn("could not put back notes: no `claude` on PATH", self.message())
+        self.assertEqual(self.record(), record)
+
+    def test_a_record_that_names_a_file_other_than_a_backup_adds_nothing(self):
+        self.wrapped_once()
+        elsewhere = self.in_home("elsewhere")
+        os.mkdir(elsewhere)
+        with open(os.path.join(elsewhere, "x.json"), "w") as f:
+            json.dump({"mcpServers": {"planted": {"command": "planted-mcp"}}}, f)
+        # The second one starts like a backup and then climbs out of the folder.
+        os.mkdir(self.config + ".mcp-nap-20261226")
+        calls = self.claude_calls()
+        for backup in (os.path.join(elsewhere, "x.json"),
+                       self.config + ".mcp-nap-20261226/../elsewhere/x.json"):
+            for command in (("wrap-new",), ("wrap",), ("setup", "--yes")):
+                with self.subTest(backup=backup, command=command):
+                    self.assertTrue(os.path.exists(backup))
+                    with open(self.record_path(), "w") as f:
+                        json.dump({"backup": backup, "out": "planted", "left": []}, f)
+                    run = self.nap(*command)
+                    self.assertEqual((run.returncode, run.stderr), (0, ""))
+                    self.assertNotIn("planted", run.stdout)
+                    self.assertNotIn("planted", self.servers())
+        self.assertEqual(self.claude_calls(), calls)
 
     def test_a_record_whose_backup_is_gone_is_dropped_quietly(self):
         self.cut_off_notes()
@@ -2720,8 +2842,7 @@ class CutOff(unittest.TestCase):
             os.killpg(hook.pid, signal.SIGKILL)
         hook.wait(30)
         self.release("go")
-        until(lambda: "notes" in self.servers() and self.record() == b"",
-              "the cut loose wrap to finish")
+        until(self.notes_are_back, "the cut loose wrap to finish")
         self.assert_napping(self.servers()["notes"], "notes", self.NOTES)
 
     @unittest.skipIf(os.name == "nt", "taskkill /T finds the wrap there, and the record covers that")
@@ -2746,8 +2867,7 @@ class CutOff(unittest.TestCase):
                     pass
         hook.wait(30)
         self.release("go")
-        until(lambda: "notes" in self.servers() and self.record() == b"",
-              "the cut loose wrap to finish")
+        until(self.notes_are_back, "the cut loose wrap to finish")
         self.assert_napping(self.servers()["notes"], "notes", self.NOTES)
 
     @unittest.skipIf(os.name == "nt", "no SIGKILL to send to the parent, which is cmd.exe there")
