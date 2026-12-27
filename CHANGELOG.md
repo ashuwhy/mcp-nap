@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.3 - 2026-12-27
+
 - A server that is slow to exit no longer stays behind when you leave Claude Code on macOS or Linux. Claude Code kills mcp-nap half a second after asking it to stop, and mcp-nap waited a whole second before it ended the server.
 
 ## 0.5.2 - 2026-12-27
