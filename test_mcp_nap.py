@@ -642,7 +642,7 @@ for line in sys.stdin:
         continue
     result = {"initialize": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
                              "serverInfo": {"name": "deaf", "version": "0"}},
-              "tools/list": {"tools": []}}[msg["method"]]
+              "tools/list": {"tools": []}, "tools/call": {"content": []}}[msg["method"]]
     print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
 time.sleep(60)
 """
@@ -661,9 +661,18 @@ class ServerBehindALauncher(unittest.TestCase):
     def open(self, opts=()):
         session = Session(self.home, [sys.executable, os.path.join(self.home, "launcher.py")], opts)
         self.addCleanup(session.close)
+        self.read_pid()
+        return session
+
+    def read_pid(self):
         with open(os.path.join(self.home, "pid")) as f:
             self.pid = int(f.read())
-        return session
+
+    def quit_like_claude_code(self, session):
+        # What 2.1.358 sends when it leaves, with these pauses.
+        for signum, pause in ((signal.SIGINT, 0.1), (signal.SIGTERM, 0.4), (signal.SIGKILL, 0)):
+            session.proc.send_signal(signum)
+            time.sleep(pause)
 
     def assert_server_ends(self, within):
         deadline = time.monotonic() + within
@@ -687,6 +696,23 @@ class ServerBehindALauncher(unittest.TestCase):
     def test_terminating_the_wrapper_ends_it(self):
         self.open().proc.terminate()
         self.assert_server_ends(within=5)
+
+    def test_a_client_that_kills_the_wrapper_half_a_second_later_leaves_nothing(self):
+        self.quit_like_claude_code(self.open())
+        self.assert_server_ends(within=1)
+
+    def test_nor_does_it_leave_the_one_an_idle_stop_was_ending(self):
+        session = self.open(["--idle", "1"])
+        stopping = self.pid
+        time.sleep(2.5)
+        session.call("any")
+        self.read_pid()
+        self.assertNotEqual(self.pid, stopping)
+        os.kill(stopping, 0)
+        self.quit_like_claude_code(session)
+        self.assert_server_ends(within=1)
+        self.pid = stopping
+        self.assert_server_ends(within=1)
 
     def test_closing_the_session_during_an_idle_stop_ends_it(self):
         session = self.open(["--idle", "1"])
