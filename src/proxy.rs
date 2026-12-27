@@ -138,7 +138,16 @@ pub fn run(name: &str, command: Vec<String>, idle: u64, reauth: Option<String>) 
     let nap = Arc::new(Nap::new(name, command, idle, reauth));
     let stopped = nap.clone();
     on_stop_signal(move |signum| {
-        stopped.close();
+        // Claude Code 2.1.358 kills mcp-nap half a second after its SIGINT. A server that is
+        // still there by then would stay, because no one else signals its group.
+        let late = stopped.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(350));
+            for server in &lock(&late.state).servers {
+                server.proc.kill();
+            }
+        });
+        stopped.close(Duration::from_millis(100));
         std::process::exit(128 + signum);
     });
     // --idle 0 keeps a server that holds state, such as a browser, running once started.
@@ -153,7 +162,8 @@ pub fn run(name: &str, command: Vec<String>, idle: u64, reauth: Option<String>) 
             nap.handle(&line, &msg);
         }
     }
-    nap.close();
+    // Clients that close stdin give a server about two seconds to go before they kill it.
+    nap.close(Duration::from_secs(1));
     std::process::exit(0);
 }
 
@@ -661,16 +671,17 @@ impl Nap {
         lock(&self.state).servers.retain(|known| !Arc::ptr_eq(known, server));
     }
 
-    fn close(&self) {
+    fn close(&self, grace: Duration) {
         let (servers, login) = {
             let mut state = lock(&self.state);
             state.closing = true;
             (state.servers.clone(), state.login.clone())
         };
-        // Clients give a server about two seconds to go before they kill it.
-        for server in &servers {
-            self.stop(server, Duration::from_secs(1));
-        }
+        thread::scope(|all| {
+            for server in &servers {
+                all.spawn(move || self.stop(server, grace));
+            }
+        });
         if let Some(login) = login {
             login.kill();
         }

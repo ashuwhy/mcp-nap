@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A server that is slow to exit no longer stays behind when you leave Claude Code on macOS or Linux. Claude Code kills mcp-nap half a second after asking it to stop, and mcp-nap waited a whole second before it ended the server.
+
 ## 0.5.2 - 2026-12-27
 
 - `doctor` on macOS counts memory the way Activity Monitor does. It used the resident size before, which leaves out what macOS has compressed, so idle servers read far too low.
