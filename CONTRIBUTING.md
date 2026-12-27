@@ -28,6 +28,6 @@ uv tool install --force --reinstall --refresh .
 
 ## Good places to start
 
-- Wrap a server on Windows, call one of its tools from a signed-in Claude Code, and say what happened. So far only the config edits were tried there, without a login.
+- Wrap a server on Windows or Linux, call one of its tools from a signed-in Claude Code, and say what happened. So far tools were only called there with a stand-in for the Claude API, without a login.
 - Run `python3 bench/measure.py` on Linux or Windows and post the output in an issue.
 - Try a client the README doesn't cover and write down what it starts, and when.
