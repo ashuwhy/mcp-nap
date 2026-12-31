@@ -18,6 +18,8 @@ const USAGE: &str = "\
 usage: mcp-nap setup [--wrap-new | --remind | --undo] [--yes]
        mcp-nap wrap [NAME...] [--idle SECONDS] [--client cursor|vscode] [--dry-run]
        mcp-nap unwrap [NAME...] [--client cursor|vscode] [--dry-run]
+       mcp-nap wrap --project [NAME...] [--idle SECONDS] [--dry-run]
+       mcp-nap unwrap --project [NAME...] [--dry-run]
        mcp-nap doctor
        mcp-nap wrap-new
        mcp-nap remind
@@ -29,7 +31,10 @@ since the last wrap, remind only names them. setup shows what it would wrap in C
 Cursor and VS Code, and asks first. With --wrap-new or --remind it also adds that hook to
 Claude Code's settings.json; --undo takes it all back.
 --idle defaults to 600 seconds; wrap and setup use 0 for a browser server. 0 never stops it.
-Without --client, wrap and unwrap edit Claude Code's user servers through `claude mcp`.";
+Without --client, wrap and unwrap edit Claude Code's user servers through `claude mcp`.
+--project is for the servers in a repo's .mcp.json that you have approved in Claude Code. The
+file stays as it is: wrap gives you a private copy of each that runs through mcp-nap, and
+unwrap takes the copies out again.";
 
 fn main() {
     let args: Vec<String> =
@@ -72,6 +77,8 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
     let prefixed = |why| format!("mcp-nap: {why}");
     let idle = seconds(&mut args).map_err(prefixed)?.unwrap_or(600);
     let reauth = option(&mut args, "--reauth").map_err(prefixed)?;
+    // Only a mark for wrap and unwrap, see FROM in config.rs.
+    option(&mut args, "--from").map_err(prefixed)?;
     if args.is_empty() || command.is_empty() {
         return Err(USAGE.into());
     }

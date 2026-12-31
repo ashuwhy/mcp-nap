@@ -12,7 +12,7 @@ use serde_json::ser::{PrettyFormatter, Serializer};
 use serde_json::value::RawValue;
 use serde_json::{Deserializer, Map, Value, json};
 
-use crate::doctor::{printable, split, stem};
+use crate::doctor::{printable, project_servers, split, stem};
 use crate::look;
 use crate::process::{cut_loose, find, home, on_path, pathext};
 use crate::proxy::{cache_folder, fnv, private_folder};
@@ -173,6 +173,10 @@ fn is_wrapped(entry: &Value) -> bool {
 fn holds_browser(words: &[String]) -> bool {
     let words = words.join(" ").to_lowercase();
     ["playwright", "puppeteer", "selenium", "chrome", "browser"].iter().any(|b| words.contains(b))
+}
+
+fn holds_browser_note(names: &[String]) -> String {
+    format!("{}: holds a browser, so it stays on after its first call (--idle 0)", names.join(", "))
 }
 
 /// uvx runs a copy in uv's cache, which is gone after the next `uv cache clean`.
@@ -337,9 +341,16 @@ pub fn rewrite(command: &str, mut args: Vec<String>) -> Result<(), String> {
         Some("vscode") => VSCODE,
         Some(_) => return Err("--client takes cursor or vscode".into()),
     };
-    let dry_run = args.iter().any(|arg| arg == "--dry-run");
-    args.retain(|arg| arg != "--dry-run");
+    let has = |flag: &str| args.iter().any(|arg| arg == flag);
+    let (dry_run, project) = (has("--dry-run"), has("--project"));
+    args.retain(|arg| arg != "--dry-run" && arg != "--project");
     refuse_options(command, &args)?;
+    if project && client.name.is_some() {
+        return Err("--project is for Claude Code's .mcp.json, so it does not go with --client".into());
+    }
+    if project {
+        return rewrite_project(command, &args, idle, dry_run);
+    }
     // Held to the end, so that of two runs at once the second finds what the first one did.
     let mut record = if dry_run { None } else { open_record(&client, true).filter(|file| file.lock().is_ok()) };
     let mut config = load(&client)?;
@@ -379,10 +390,7 @@ pub fn rewrite(command: &str, mut args: Vec<String>) -> Result<(), String> {
     let backup = back_up(&config.path)?;
     let mut notes = Vec::new();
     if !choice.browsers.is_empty() {
-        notes.push(format!(
-            "{}: holds a browser, so it stays on after its first call (--idle 0)",
-            choice.browsers.join(", ")
-        ));
+        notes.push(holds_browser_note(&choice.browsers));
     }
     match claude {
         Some(claude) => {
@@ -428,21 +436,26 @@ fn find_claude() -> Result<PathBuf, String> {
         .ok_or_else(|| "no `claude` on PATH; it edits the config so live sessions don't clobber it".into())
 }
 
-fn claude_mcp(claude: &Path, args: &[&str], stdin: Stdio) -> Result<(), String> {
+/// Runs `claude mcp` in folder, which only matters for a project's servers, and returns what it
+/// printed.
+fn claude_mcp(claude: &Path, folder: Option<&Path>, args: &[&str], stdin: Stdio) -> Result<String, String> {
     let mut command = Command::new(claude);
+    if let Some(folder) = folder {
+        command.current_dir(folder);
+    }
     if cfg!(windows) {
         // claude.cmd calls plain `node`, which cmd.exe looks for in the working directory first.
         command.env("NoDefaultCurrentDirectoryInExePath", "1");
     }
     let done = command
-        .args(["mcp", args[0], "-s", "user"])
-        .args(&args[1..])
+        .arg("mcp")
+        .args(args)
         .env("PATH", absolute_path())
         .stdin(stdin)
         .output()
         .map_err(|err| format!("could not run {}: {err}", claude.display()))?;
     if done.status.success() {
-        return Ok(());
+        return Ok(String::from_utf8_lossy(&done.stdout).into_owned());
     }
     let said = if done.stderr.is_empty() { done.stdout } else { done.stderr };
     Err(String::from_utf8_lossy(&said).trim().to_owned())
@@ -486,9 +499,11 @@ fn edit_through_claude(
         // unlocks a file with the program that locked it.
         let held = record.as_ref().filter(|_| cfg!(unix)).and_then(|file| file.try_clone().ok());
         let new = changed(name).unwrap_or(old).to_string();
-        let failed = match claude_mcp(claude, &["remove", name], held.map_or_else(Stdio::null, Stdio::from)) {
+        let failed = match claude_mcp(claude, None, &["remove", "-s", "user", name], held.map_or_else(Stdio::null, Stdio::from)) {
             Err(err) => Some(("remove", err)),
-            Ok(()) => claude_mcp(claude, &["add-json", name, &new], Stdio::null()).err().map(|err| ("add-json", err)),
+            Ok(_) => claude_mcp(claude, None, &["add-json", "-s", "user", name, &new], Stdio::null())
+                .err()
+                .map(|err| ("add-json", err)),
         };
         if let Some((step, err)) = failed {
             let restored = restore(claude, name, old).is_ok();
@@ -529,9 +544,9 @@ fn edit_through_claude(
 
 /// Adds a server's old entry again. That it is there already will do too.
 fn restore(claude: &Path, name: &str, old: &Value) -> Result<(), String> {
-    let added = claude_mcp(claude, &["add-json", name, &old.to_string()], Stdio::null());
+    let added = claude_mcp(claude, None, &["add-json", "-s", "user", name, &old.to_string()], Stdio::null());
     let there = || load(&CLAUDE).is_ok_and(|now| now.servers.contains_key(name));
-    added.or_else(|err| if there() { Ok(()) } else { Err(err) })
+    added.map(drop).or_else(|err| if there() { Ok(()) } else { Err(err) })
 }
 
 /// The file that runs which edit the same config lock, to take turns. While Claude Code's
@@ -614,6 +629,282 @@ fn would_put_back(config: &mut Config) -> Option<String> {
     let (name, entry) = cut_off(&mut record, config)?.out?;
     config.servers.insert(name.clone(), entry);
     Some(name)
+}
+
+/// In the arguments of a copy that wrap --project made, so that it is known again. A local entry
+/// without it is the user's own.
+const FROM: [&str; 2] = ["--from", ".mcp.json"];
+
+/// A private copy, in Claude Code's local scope, of a server in .mcp.json.
+struct ProjectCopy<'a> {
+    entry: &'a Value,
+    own: Vec<String>,
+    idle: Option<u64>,
+}
+
+impl ProjectCopy<'_> {
+    /// None for an entry that wrap --project did not make.
+    fn of(entry: &Value) -> Option<ProjectCopy<'_>> {
+        let words = stdio_words(entry)?;
+        let (_, own) = runner(&words).filter(|(tool, _)| *tool == "mcp-nap")?;
+        let mut options = words[..words.len() - own.len() - 1].to_vec();
+        if !options.windows(2).any(|pair| pair == FROM) {
+            return None;
+        }
+        Some(ProjectCopy { entry, own: own.to_vec(), idle: seconds(&mut options).ok().flatten() })
+    }
+
+    /// Compares only what `claude mcp add-json` keeps. A cwd, for one, it drops without a word.
+    fn is_up_to_date(&self, shared: &Value) -> bool {
+        stdio_words(shared).is_some_and(|words| words == self.own)
+            && ["env", "timeout", "alwaysLoad"].iter().all(|key| self.entry.get(key) == shared.get(key))
+    }
+}
+
+/// The path with its links followed, and without the \\?\ that Windows puts in front: cmd.exe,
+/// which runs claude.cmd, does not start in such a folder.
+fn real(path: &Path) -> PathBuf {
+    let real = fs::canonicalize(path).unwrap_or_else(|_| path.into());
+    match real.to_str().and_then(|path| path.strip_prefix(r"\\?\")) {
+        Some(plain) if !plain.starts_with("UNC") => plain.into(),
+        _ => real,
+    }
+}
+
+/// The folder under which Claude Code keeps the local servers for the working directory, and the
+/// folders from here up to the top of this checkout, without that one.
+fn project() -> Result<(PathBuf, Vec<PathBuf>), String> {
+    let here = std::env::current_dir().map_err(|err| format!("could not tell the current folder: {err}"))?;
+    let here = real(&here);
+    let Some(top) = here.ancestors().find(|folder| folder.join(".git").exists()) else {
+        return Ok((here, Vec::new()));
+    };
+    let below = here.ancestors().take_while(|folder| *folder != top).map(PathBuf::from).collect();
+    Ok((main_checkout(top).unwrap_or_else(|| top.into()), below))
+}
+
+/// For the top of a worktree the top of the main checkout, or the bare repo itself. None for
+/// anything else: .git is a folder there, or in a submodule names a repo without a commondir.
+fn main_checkout(top: &Path) -> Option<PathBuf> {
+    let pointer = fs::read_to_string(top.join(".git")).ok()?;
+    let git = top.join(pointer.strip_prefix("gitdir:")?.trim());
+    let common = fs::read_to_string(git.join("commondir")).ok()?;
+    let common = real(&git.join(common.trim()));
+    if common.ends_with(".git") { common.parent().map(PathBuf::from) } else { Some(common) }
+}
+
+/// Whether a key under "projects" in Claude Code's config stands for folder.
+fn is_key_of(key: &str, folder: &Path) -> bool {
+    if cfg!(windows) {
+        let plain = |path: &str| path.replace('\\', "/").to_lowercase();
+        return plain(key) == plain(&text(folder));
+    }
+    // Claude Code writes an umlaut as one character, where a name made in Finder has two.
+    Path::new(key) == folder || !key.is_ascii() && fs::canonicalize(key).is_ok_and(|real| real == folder)
+}
+
+fn shared_config(folder: &Path) -> Result<Config, String> {
+    let path = folder.join(".mcp.json");
+    let text = fs::read_to_string(&path).map_err(|err| match err.kind() {
+        io::ErrorKind::NotFound => format!("no .mcp.json in {}", folder.display()),
+        _ => format!("could not read {}: {err}", path.display()),
+    })?;
+    let mut whole: Value =
+        serde_json::from_str(&text).map_err(|err| format!("could not read {}: {err}", path.display()))?;
+    let servers = match whole.get_mut("mcpServers").map(Value::take) {
+        Some(Value::Object(servers)) => servers,
+        _ => Map::new(),
+    };
+    Ok(Config { path, text, whole: Map::new(), servers })
+}
+
+/// wrap and unwrap for the servers in a repo's .mcp.json, which stays as it is. Claude Code takes
+/// a local entry before a shared one of the same name, so wrap adds a local copy that runs through
+/// mcp-nap. No server is out of a config in between, so there is no record and no backup. A backup
+/// would also have wrap-new take every server in it for one that was left bare on purpose.
+fn rewrite_project(command: &str, names: &[String], idle: Option<u64>, dry_run: bool) -> Result<(), String> {
+    let (root, below) = project()?;
+    let _turn = if dry_run { None } else { open_record(&CLAUDE, true).filter(|file| file.lock().is_ok()) };
+    let projects = project_servers(&load(&CLAUDE)?.text).into_iter();
+    let local: Entry = projects.filter(|(key, _)| is_key_of(key, &root)).flat_map(|(_, servers)| servers).collect();
+    if command == "wrap" {
+        wrap_project(&root, &below, &local, names, idle, dry_run)
+    } else {
+        unwrap_project(&root, &local, names, dry_run)
+    }
+}
+
+fn refuse_missing(names: &[String], servers: &Entry, place: &str) -> Result<(), String> {
+    let missing: Vec<&str> = names.iter().filter(|name| !servers.contains_key(*name)).map(String::as_str).collect();
+    if missing.is_empty() { Ok(()) } else { Err(format!("no {place} named {}", missing.join(", "))) }
+}
+
+/// Names and reasons can come from a file that others wrote.
+fn say_left(name: &str, why: &str) {
+    say(&printable(&format!("left {name} alone: {why}")));
+}
+
+fn wrap_project(
+    root: &Path,
+    below: &[PathBuf],
+    local: &Entry,
+    names: &[String],
+    idle: Option<u64>,
+    dry_run: bool,
+) -> Result<(), String> {
+    let shared = shared_config(root)?;
+    refuse_missing(names, &shared.servers, &format!("MCP server in {}", shared.path.display()))?;
+    let nearer: Vec<Config> = below.iter().filter_map(|folder| shared_config(folder).ok()).collect();
+    let (mut ready, mut stale, mut browsers) = (Vec::new(), Vec::new(), Vec::new());
+    for (name, entry) in shared.servers.iter().filter(|(name, _)| names.is_empty() || names.contains(name)) {
+        let copy = match local.get(name).map(ProjectCopy::of) {
+            Some(None) => {
+                say_left(name, "you have a local entry of your own with that name");
+                continue;
+            }
+            copy => copy.flatten(),
+        };
+        if copy.as_ref().is_some_and(|copy| copy.is_up_to_date(entry) && (idle.is_none() || idle == copy.idle)) {
+            say_left(name, "already wrapped, and its entry in .mcp.json is the same as then");
+            continue;
+        }
+        let idle = idle.or(copy.as_ref().and_then(|copy| copy.idle));
+        let mut choice = choose("wrap", &CLAUDE, &shared, std::slice::from_ref(name), idle);
+        let hidden = nearer.iter().find(|config| config.servers.contains_key(name));
+        let hides = |config: &Config| format!("{} has it too, and a copy would hide that one", config.path.display());
+        let why = choice.left.pop().map(|(_, why)| why).or_else(|| hidden.map(hides));
+        if copy.is_some() {
+            stale.push(name.as_str());
+        }
+        match why {
+            Some(why) if copy.is_some() => say_left(name, &format!("{why}. {}", older_copy(dry_run))),
+            Some(why) => say_left(name, &why),
+            None => {
+                browsers.append(&mut choice.browsers);
+                ready.extend(choice.changed);
+            }
+        }
+    }
+    if ready.is_empty() && stale.is_empty() {
+        say("nothing to wrap");
+        return Ok(());
+    }
+    if dry_run {
+        if ready.is_empty() {
+            say("nothing to wrap");
+        } else {
+            say(&format!("would wrap: {}", joined(ready.iter().map(|(name, _)| name))));
+            say("Whether you approved them in Claude Code is only checked in the real run, which starts each one once.");
+        }
+        return Ok(());
+    }
+    let claude = find_claude()?;
+    let mut failed = Vec::new();
+    // First, because `claude mcp get` shows a copy in place of the shared entry.
+    for name in &stale {
+        if let Err(err) = claude_mcp(&claude, Some(root), &["remove", "-s", "local", name], Stdio::null()) {
+            failed.push(format!("claude mcp remove {name} failed, so its older copy is still in use: {err}"));
+            ready.retain(|(known, _)| known != name);
+        }
+    }
+    if !ready.is_empty() {
+        say("asking Claude Code which servers you approved, this starts each of those once");
+    }
+    // All at once: a server that never answers holds this for 30 seconds.
+    let answers: Vec<Result<(), String>> = std::thread::scope(|scope| {
+        let asked: Vec<_> =
+            ready.iter().map(|(name, _)| scope.spawn(|| is_approved(&claude, root, name))).collect();
+        asked.into_iter().map(|answer| answer.join().unwrap_or_else(|_| Err("could not ask".into()))).collect()
+    });
+    let mut wrapped = Vec::new();
+    for ((name, mut entry), answer) in ready.into_iter().zip(answers) {
+        if let Err(why) = answer {
+            let older = if stale.contains(&name.as_str()) { format!(". {}", older_copy(false)) } else { String::new() };
+            say_left(&name, &format!("{why}{older}"));
+            continue;
+        }
+        if let Some(args) = entry["args"].as_array_mut() {
+            let at = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
+            args.splice(at..at, FROM.map(Value::from));
+        }
+        let add = ["add-json", "-s", "local", &name, &entry.to_string()];
+        match claude_mcp(&claude, Some(root), &add, Stdio::null()) {
+            Ok(_) => wrapped.push(name),
+            Err(err) => failed.push(format!("claude mcp add-json {name} failed, so the shared entry is in use: {err}")),
+        }
+    }
+    if wrapped.is_empty() {
+        say("nothing to wrap");
+    } else {
+        say(&format!("wrapped: {}", joined(&wrapped)));
+        browsers.retain(|name| wrapped.contains(name));
+        if !browsers.is_empty() {
+            say(&holds_browser_note(&browsers));
+        }
+        say(&format!("These are private copies for {}. Its .mcp.json is as it was.", root.display()));
+    }
+    if !wrapped.is_empty() || !stale.is_empty() {
+        say(CLAUDE.restart);
+    }
+    if failed.is_empty() { Ok(()) } else { Err(failed.join("\n")) }
+}
+
+fn older_copy(dry_run: bool) -> &'static str {
+    if dry_run { "Its older copy would be removed" } else { "Its older copy is removed, so the shared entry is in use" }
+}
+
+fn joined<'a>(names: impl IntoIterator<Item = &'a String>) -> String {
+    names.into_iter().map(String::as_str).collect::<Vec<_>>().join(", ")
+}
+
+/// Whether Claude Code would start a server of .mcp.json without a question, which a local entry
+/// is never asked about. In 2.1.358 `claude mcp get` starts one that is approved, and only then
+/// says so. Any other word means no, also one that a later version brings.
+fn is_approved(claude: &Path, root: &Path, name: &str) -> Result<(), String> {
+    let said = claude_mcp(claude, Some(root), &["get", name], Stdio::null()).map_err(|err| reason(&err))?;
+    // The first ones: what comes after them is the server's own command and env.
+    let field = |key: &str| said.lines().find_map(|line| line.trim_start().strip_prefix(key)).unwrap_or_default().trim();
+    let (scope, status) = (field("Scope:"), field("Status:"));
+    let status = status.trim_start_matches(|c: char| !c.is_alphanumeric());
+    if !scope.starts_with("Project config") {
+        return Err(format!("Claude Code did not answer for the one in .mcp.json, but: {scope}"));
+    }
+    if status != "Connected" {
+        return Err(format!("Claude Code does not say Connected, but: {status}"));
+    }
+    Ok(())
+}
+
+fn unwrap_project(root: &Path, local: &Entry, names: &[String], dry_run: bool) -> Result<(), String> {
+    refuse_missing(names, local, &format!("local MCP server for {}", root.display()))?;
+    let mut copies = Vec::new();
+    for (name, entry) in local.iter().filter(|(name, _)| names.is_empty() || names.contains(name)) {
+        if ProjectCopy::of(entry).is_some() {
+            copies.push(name);
+        } else if !names.is_empty() {
+            say_left(name, "it is not a copy that wrap --project made");
+        }
+    }
+    if copies.is_empty() {
+        say("nothing to unwrap");
+        return Ok(());
+    }
+    if dry_run {
+        say(&format!("would unwrap: {}", joined(copies)));
+        return Ok(());
+    }
+    let claude = find_claude()?;
+    let mut failed = Vec::new();
+    copies.retain(|name| {
+        let removed = claude_mcp(&claude, Some(root), &["remove", "-s", "local", name], Stdio::null());
+        failed.extend(removed.as_ref().err().map(|err| format!("claude mcp remove {name} failed: {err}")));
+        removed.is_ok()
+    });
+    if !copies.is_empty() {
+        say(&format!("unwrapped: {}", joined(copies)));
+        say(CLAUDE.restart);
+    }
+    if failed.is_empty() { Ok(()) } else { Err(failed.join("\n")) }
 }
 
 fn refuse_options(command: &str, args: &[String]) -> Result<(), String> {
