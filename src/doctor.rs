@@ -228,7 +228,7 @@ fn npx_packages(line: &str) -> Option<String> {
 
 /// Any program can put a path on its command line. Opening \\host\share would make Windows log in
 /// to that host.
-fn on_a_local_disk(path: &str) -> bool {
+pub fn on_a_local_disk(path: &str) -> bool {
     let shared = path.len() > 1 && path.chars().take(2).all(|c| matches!(c, '/' | '\\'));
     Path::new(path).is_absolute() && !shared
 }
