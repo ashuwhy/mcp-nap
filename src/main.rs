@@ -29,12 +29,13 @@ doctor lists the MCP servers running now and the memory they hold, and changes n
 wrap-new and remind are for a Claude Code SessionStart hook: wrap-new wraps the servers added
 since the last wrap, remind only names them. setup shows what it would wrap in Claude Code,
 Cursor and VS Code, and asks first. With --wrap-new or --remind it also adds that hook to
-Claude Code's settings.json; --undo takes it all back.
+Claude Code's settings.json; --undo takes it all back, except the copies --project made.
 --idle defaults to 600 seconds; wrap and setup use 0 for a browser server. 0 never stops it.
 Without --client, wrap and unwrap edit Claude Code's user servers through `claude mcp`.
 --project is for the servers in a repo's .mcp.json that you have approved in Claude Code. The
 file stays as it is: wrap gives you a private copy of each that runs through mcp-nap, and
-unwrap takes the copies out again.";
+unwrap takes the copies out again. When a copy in the repo you are in is out of date, doctor,
+wrap-new and remind say so and change nothing about it.";
 
 fn main() {
     let args: Vec<String> =

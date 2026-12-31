@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- New `wrap --project` makes the servers in a repo's `.mcp.json` sleep too. The file stays as it is, you get a private copy of each server you approved in Claude Code, and `unwrap --project` takes the copies out again.
+- `doctor`, `wrap-new` and `remind` say when such a copy is out of date because `.mcp.json` changed, and which command to run.
+- `setup` names the servers in the repo's `.mcp.json` that it leaves alone, and `setup --undo` lists the folders that still have copies.
+
 ## 0.5.3 - 2026-12-27
 
 - A server that is slow to exit no longer stays behind when you leave Claude Code on macOS or Linux. Claude Code kills mcp-nap half a second after asking it to stop, and mcp-nap waited a whole second before it ended the server.
