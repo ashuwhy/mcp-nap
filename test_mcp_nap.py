@@ -3408,10 +3408,12 @@ class ProjectWrap(unittest.TestCase):
         self.assertEqual((self.tree(), self.local()), (before, {}))
 
     def told(self, cwd=None):
-        """What wrap-new says at the start of a session, a line each, and that doctor says the same."""
+        """What wrap-new says at the start of a session, a line each, and that remind and doctor say the same."""
         before = self.tree()
-        hook, doctor = self.nap("wrap-new", cwd=cwd), self.nap("doctor", cwd=cwd)
-        self.assertEqual((hook.returncode, hook.stderr, doctor.returncode, doctor.stderr), (0, "", 0, ""))
+        hook, remind, doctor = (self.nap(command, cwd=cwd) for command in ("wrap-new", "remind", "doctor"))
+        for run in (hook, remind, doctor):
+            self.assertEqual((run.returncode, run.stderr), (0, ""))
+        self.assertEqual(remind.stdout, hook.stdout)
         self.assertEqual((self.tree(), self.verbs()), (before, []))
         lines = json.loads(hook.stdout)["systemMessage"].splitlines() if hook.stdout else []
         lines = [line.removeprefix("mcp-nap: ") for line in lines]
@@ -3482,15 +3484,18 @@ class ProjectWrap(unittest.TestCase):
         self.share({})
         self.assertEqual(self.told(), [])
 
-    def test_the_hook_says_it_after_what_it_wrapped(self):
+    def test_each_hook_says_it_after_the_new_servers(self):
         self.write_config({"old": WrapNew.OLD})
         self.nap("wrap")
         self.share({"files": self.FILES})
         self.wrap()
         self.share({})
         Remind.add(self, notes=WrapNew.NOTES)
-        said = json.loads(self.nap("wrap-new").stdout)["systemMessage"]
-        self.assertRegex(said, r"^mcp-nap: 1 new server .*\nmcp-nap: files is no longer in .mcp.json.*$")
+        for hook, new in (("remind", "is not wrapped"), ("wrap-new", "now sleeps")):
+            with self.subTest(hook=hook):
+                said = json.loads(self.nap(hook).stdout)["systemMessage"]
+                self.assertRegex(
+                    said, r"^mcp-nap: 1 new server %s.*\nmcp-nap: files is no longer in .mcp.json.*$" % new)
 
     def test_setup_names_the_shared_servers_and_wraps_none(self):
         self.share({"store": self.STORE, "files": self.FILES, "two\nlines\x1b[2J": self.FILES,
