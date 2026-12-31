@@ -1426,8 +1426,8 @@ fn new_servers(client: &Client, left: &[String]) -> Vec<String> {
     bare.filter(|name| left.contains(name) || is_new(name)).collect()
 }
 
-/// Names the servers added since the last wrap, as a Claude Code hook shows a message to the
-/// user, and changes nothing.
+/// Names the servers added since the last wrap and the copies that are out of date, and changes
+/// nothing.
 pub fn remind(args: Vec<String>) -> Result<(), String> {
     if let Some(extra) = args.first() {
         return Err(format!("remind takes no arguments, not {extra}"));
@@ -1440,17 +1440,23 @@ pub fn remind(args: Vec<String>) -> Result<(), String> {
             }
         }
     }
-    if new.is_empty() {
-        return Ok(());
+    let mut parts = Vec::new();
+    if !new.is_empty() {
+        let (many, them) = if new.len() == 1 { ("server is", "it") } else { ("servers are", "them") };
+        let names = printable(&new.join(", "));
+        parts.push(format!("{} new {many} not wrapped ({names}). To wrap {them}: mcp-nap setup", new.len()));
     }
-    let (many, them) = if new.len() == 1 { ("server is", "it") } else { ("servers are", "them") };
-    let message = format!(
-        "mcp-nap: {} new {many} not wrapped ({}). To wrap {them}: mcp-nap setup",
-        new.len(),
-        printable(&new.join(", "))
-    );
-    say(&json!({ "systemMessage": message }).to_string());
+    parts.extend(outdated_copies());
+    say_in_session(&parts);
     Ok(())
+}
+
+/// Prints a line for each part, as a Claude Code hook shows a message to the user.
+fn say_in_session(parts: &[String]) {
+    if !parts.is_empty() {
+        let message: Vec<String> = parts.iter().map(|part| format!("mcp-nap: {part}")).collect();
+        say(&json!({ "systemMessage": message.join("\n") }).to_string());
+    }
 }
 
 /// Wraps the servers that remind would name, for the same hook, after putting back one that a
@@ -1509,10 +1515,7 @@ pub fn wrap_new(args: Vec<String>) -> Result<(), String> {
         }
     }
     parts.extend(outdated_copies());
-    if !parts.is_empty() {
-        let message: Vec<String> = parts.iter().map(|part| format!("mcp-nap: {part}")).collect();
-        say(&json!({ "systemMessage": message.join("\n") }).to_string());
-    }
+    say_in_session(&parts);
     Ok(())
 }
 
