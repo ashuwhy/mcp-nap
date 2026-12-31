@@ -81,7 +81,7 @@ In the session that does the wrapping, the first prompt waits, about 1.3 s for e
 mcp-nap unwrap X && mcp-nap wrap X
 ```
 
-If you only want to be told, run `mcp-nap setup --remind --yes`. That hook, `mcp-nap remind`, says when a server isn't wrapped and changes nothing. `mcp-nap setup --undo` takes out either one. Both need Claude Code 2.1.139 or newer. Without a hook, run `mcp-nap setup` again after adding a server.
+If you only want to be told, run `mcp-nap setup --remind --yes`. That hook, `mcp-nap remind`, says when a server isn't wrapped or when your copy of a [`.mcp.json` server](#servers-in-a-repos-mcpjson) is out of date, and changes nothing. `mcp-nap setup --undo` takes out either one. Both need Claude Code 2.1.139 or newer. Without a hook, run `mcp-nap setup` again after adding a server.
 
 ### One client or a few servers
 
@@ -93,6 +93,25 @@ mcp-nap wrap --dry-run               # say what would change, and stop
 ```
 
 A server that looks like it drives a browser (Playwright, Puppeteer, Chrome DevTools) is wrapped with `--idle 0`: it still sleeps until its first call, then stays on so it keeps its page. Other servers that hold state need that flag from you, see [Servers that keep state](#servers-that-keep-state).
+
+### Servers in a repo's `.mcp.json`
+
+A repo can bring its own servers in a `.mcp.json`, and Claude Code starts those in every session too. `setup` and plain `wrap` leave them alone, so to make them sleep, run this from anywhere in the repo:
+
+```bash
+mcp-nap wrap --project               # every server in it that you approved
+mcp-nap wrap --project postgres      # only this one
+mcp-nap unwrap --project             # take your copies out again
+```
+
+The file itself stays as it is, so nothing changes for your team. You get a private copy of each server that runs through mcp-nap, and Claude Code uses your copy instead of the shared one with the same name, in the whole repo and in its worktrees. Claude Code never asks you to approve a private server, so `wrap --project` first asks it which ones you have approved, which starts each of those once, and it leaves the rest alone. `--idle` and `--dry-run` work here too.
+
+Your copy doesn't follow `.mcp.json` by itself. When somebody changes a server there or takes it out, `mcp-nap doctor` and [the hook](#added-a-server-later) tell you which of your copies is out of date and which command to run, and they change nothing about it themselves. They only look at the repo they run in, so you hear about another repo when you start a session there.
+
+Two things can surprise you:
+
+- `claude mcp list` warns about "Conflicting scopes" for every copy, because the name is now there twice, and Claude Code's docs say that `/mcp` does the same. You can ignore the warning, but don't run the `claude mcp remove NAME -s project` that it suggests, because that takes the server out of the `.mcp.json` your team shares.
+- A subfolder can have a `.mcp.json` of its own, and your copy also hides a server with the same name in there. If you run `wrap --project` from that subfolder it sees the file and leaves the server alone, but from the root of the repo it can't see it.
 
 ## What it saves
 
@@ -117,7 +136,7 @@ Checked against Claude Code 2.1, Cursor 3.35 and VS Code 1.146 on macOS. All thr
 
 ### Claude Code
 
-Every session starts every stdio server and keeps it until the session ends, so five open sessions hold five idle copies of each. `mcp-nap wrap` edits the user servers in `~/.claude.json` (or `$CLAUDE_CONFIG_DIR/.claude.json`) through `claude mcp`, because live sessions write that file too. Then:
+Every session starts every stdio server and keeps it until the session ends, so five open sessions hold five idle copies of each. `mcp-nap wrap` edits the user servers in `~/.claude.json` (or `$CLAUDE_CONFIG_DIR/.claude.json`) through `claude mcp`, because live sessions write that file too. The servers in a repo's `.mcp.json` need [`--project`](#servers-in-a-repos-mcpjson), and one you added with plain `claude mcp add`, without `-s user`, can't be wrapped yet, because Claude Code keeps it in its local scope. Then:
 
 > Restart open Claude Code sessions to pick this up.
 
@@ -205,9 +224,10 @@ Some servers keep an OAuth token that dies on a schedule, and every call then fa
 ```bash
 mcp-nap setup --undo             # every client
 mcp-nap unwrap                   # Claude Code only, or --client cursor, --client vscode
+mcp-nap unwrap --project         # your copies for one repo, run it in there
 ```
 
-That gives every wrapped server its own command back, and `setup --undo` also takes the `SessionStart` hook out. Env edits you made to a wrapped entry after `wrap` are kept. Or quit the client and copy the backup back over the config. `wrap` printed its path; it sits next to the config as `.claude.json.mcp-nap-<date>-<time>` or `mcp.json.mcp-nap-<date>-<time>`.
+That gives every wrapped server its own command back, and `setup --undo` also takes the `SessionStart` hook out. It leaves the copies that `wrap --project` made, but it lists the folders that still have some, so you can run the last line in each. Env edits you made to a wrapped entry after `wrap` are kept. Or quit the client and copy the backup back over the config. `wrap` printed its path; it sits next to the config as `.claude.json.mcp-nap-<date>-<time>` or `mcp.json.mcp-nap-<date>-<time>`.
 
 For Claude Code, changing a server means removing it and adding it back, so a run killed in between leaves it out of the config. mcp-nap notes which one, and the next `setup`, `wrap` or `unwrap` for Claude Code, or the next session start with the `wrap-new` hook, puts it back. The backup has it too.
 
@@ -223,6 +243,7 @@ They are left alone in every client. For Claude Code, mcp-nap edits the config t
 - On Windows and Linux, `setup`, `wrap-new` and `setup --undo` were run against a real Claude Code 2.1.358 on x86-64: the native install on both, and npm's on Windows. Tools were called through wrapped servers there too, and on arm64, but a small stand-in on the same machine answered in place of the Claude API. Nobody was signed in, so a normal signed-in session on Windows or Linux is still untried.
 - On Windows, leaving Claude Code while the hook is still wrapping a new server can cut the wrap off. The server is then out of the config until the next session starts and the hook puts it back. On macOS and Linux the wrap finishes by itself.
 - `--client cursor` and `--client vscode` were run against the real apps on macOS only. Their tests pass on Linux and Windows too.
+- `wrap --project` was run against a real Claude Code 2.1.358 on macOS only so far.
 - Stdio servers only.
 - Without `--client`, `wrap` needs the `claude` CLI on PATH.
 - For Claude Code, `wrap`, `unwrap`, `setup` and `wrap-new` pass each server's entry, env values included, to `claude mcp add-json` as a command-line argument. For about a second per server, another user on the same machine can read it in `ps`.
