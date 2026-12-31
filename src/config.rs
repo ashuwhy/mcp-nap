@@ -725,13 +725,88 @@ fn shared_config(folder: &Path) -> Result<Config, String> {
 fn rewrite_project(command: &str, names: &[String], idle: Option<u64>, dry_run: bool) -> Result<(), String> {
     let (root, below) = project()?;
     let _turn = if dry_run { None } else { open_record(&CLAUDE, true).filter(|file| file.lock().is_ok()) };
-    let projects = project_servers(&load(&CLAUDE)?.text).into_iter();
-    let local: Entry = projects.filter(|(key, _)| is_key_of(key, &root)).flat_map(|(_, servers)| servers).collect();
+    let local = local_servers(&load(&CLAUDE)?, &root);
     if command == "wrap" {
         wrap_project(&root, &below, &local, names, idle, dry_run)
     } else {
         unwrap_project(&root, &local, names, dry_run)
     }
+}
+
+fn local_servers(claude: &Config, root: &Path) -> Entry {
+    let projects = project_servers(&claude.text).into_iter();
+    projects.filter(|(key, _)| is_key_of(key, root)).flat_map(|(_, servers)| servers).collect()
+}
+
+/// A line each for the copies in this repo whose entry in .mcp.json changed and for those whose
+/// entry is gone, with the command that settles it.
+pub fn outdated_copies() -> Vec<String> {
+    // A hook runs this too, so what it cannot read is not worth a word.
+    let (Ok((root, _)), Ok(claude)) = (project(), load(&CLAUDE)) else { return Vec::new() };
+    let local = local_servers(&claude, &root);
+    let copies: Vec<_> = local.iter().filter_map(|(name, entry)| Some((name, ProjectCopy::of(entry)?))).collect();
+    if copies.is_empty() {
+        return Vec::new();
+    }
+    let shared = match shared_config(&root) {
+        Ok(shared) => shared.servers,
+        Err(_) if !root.join(".mcp.json").exists() => Map::new(),
+        Err(_) => return Vec::new(),
+    };
+    let (mut changed, mut gone) = (Vec::new(), Vec::new());
+    for (name, copy) in copies {
+        match shared.get(name) {
+            None => gone.push(name.as_str()),
+            Some(entry) if !copy.is_up_to_date(entry) => changed.push(name.as_str()),
+            Some(_) => {}
+        }
+    }
+    let mut lines = Vec::new();
+    if !changed.is_empty() {
+        let it = if changed.len() == 1 { "it" } else { "them" };
+        lines.push(format!(
+            "{} changed in .mcp.json since you wrapped {it}. To take the change over: mcp-nap wrap --project {}",
+            changed.join(", "),
+            changed.join(" ")
+        ));
+    }
+    if !gone.is_empty() {
+        let (are, copy_starts, it) =
+            if gone.len() == 1 { ("is", "copy still starts", "it") } else { ("are", "copies still start", "them") };
+        lines.push(format!(
+            "{} {are} no longer in .mcp.json, but your {copy_starts}. To take {it} out: mcp-nap unwrap --project {}",
+            gone.join(", "),
+            gone.join(" ")
+        ));
+    }
+    lines.iter().map(|line| printable(line)).collect()
+}
+
+/// What setup says about .mcp.json, which it never changes: the servers here that wrap --project
+/// would take, or with --undo the folders that still have copies.
+fn project_note(claude: &Config, undo: bool) -> Option<String> {
+    if undo {
+        let projects = project_servers(&claude.text).into_iter();
+        let with_copies = projects.filter(|(_, servers)| servers.values().any(|entry| ProjectCopy::of(entry).is_some()));
+        let folders: Vec<String> = with_copies.map(|(folder, _)| folder).collect();
+        return (!folders.is_empty()).then(|| {
+            format!(
+                "wrap --project made copies that setup does not undo. Run mcp-nap unwrap --project in: {}",
+                joined(&folders)
+            )
+        });
+    }
+    let (root, _) = project().ok()?;
+    let shared = shared_config(&root).ok()?;
+    let local = local_servers(claude, &root);
+    let mut bare = choose("wrap", &CLAUDE, &shared, &[], None).changed;
+    bare.retain(|(name, _)| !local.contains_key(name));
+    (!bare.is_empty()).then(|| {
+        format!(
+            "setup leaves the servers in this repo's .mcp.json alone ({}). To wrap those you approved: mcp-nap wrap --project",
+            joined(bare.iter().map(|(name, _)| name))
+        )
+    })
 }
 
 fn refuse_missing(names: &[String], servers: &Entry, place: &str) -> Result<(), String> {
@@ -1231,10 +1306,14 @@ pub fn setup(args: Vec<String>) -> Result<(), String> {
     }
     let mut ready = Vec::new();
     let mut any_wrapped = false;
+    let mut note = None;
     for client in present {
         say(&format!("{}  {}", client.title, client.path().display()));
         match load(client) {
             Ok(mut config) => {
+                if client.name.is_none() {
+                    note = project_note(&config, undo);
+                }
                 let back = if client.name.is_none() { would_put_back(&mut config) } else { None };
                 let choice = choose(command, client, &config, &[], None);
                 any_wrapped |= config.servers.values().any(is_wrapped);
@@ -1257,6 +1336,9 @@ pub fn setup(args: Vec<String>) -> Result<(), String> {
             }
             Ok(_) => say("  a new session says when a server was added and isn't wrapped"),
         }
+    }
+    if let Some(note) = note {
+        say(&printable(&note));
     }
     // wrap-new keeps quiet until something is wrapped, and only Claude Code runs it.
     let offer = !undo && wanted.is_none() && !on.contains(&"wrap-new") && settings.is_ok()
@@ -1426,6 +1508,7 @@ pub fn wrap_new(args: Vec<String>) -> Result<(), String> {
             )),
         }
     }
+    parts.extend(outdated_copies());
     if !parts.is_empty() {
         let message: Vec<String> = parts.iter().map(|part| format!("mcp-nap: {part}")).collect();
         say(&json!({ "systemMessage": message.join("\n") }).to_string());

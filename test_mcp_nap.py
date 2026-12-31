@@ -3407,6 +3407,132 @@ class ProjectWrap(unittest.TestCase):
         self.assertEqual((run.returncode, run.stderr), (0, ""))
         self.assertEqual((self.tree(), self.local()), (before, {}))
 
+    def told(self, cwd=None):
+        """What wrap-new says at the start of a session, a line each, and that doctor says the same."""
+        before = self.tree()
+        hook, doctor = self.nap("wrap-new", cwd=cwd), self.nap("doctor", cwd=cwd)
+        self.assertEqual((hook.returncode, hook.stderr, doctor.returncode, doctor.stderr), (0, "", 0, ""))
+        self.assertEqual((self.tree(), self.verbs()), (before, []))
+        lines = json.loads(hook.stdout)["systemMessage"].splitlines() if hook.stdout else []
+        lines = [line.removeprefix("mcp-nap: ") for line in lines]
+        if lines:
+            self.assertIn("\nNext: %s\n" % "\n".join(lines), doctor.stdout)
+        else:
+            self.assertNotIn(".mcp.json", doctor.stdout)
+        return lines
+
+    def test_a_copy_is_named_once_its_entry_changed_or_is_gone(self):
+        self.share({"store": self.STORE, "files": self.FILES, "docs": self.FILES})
+        self.wrap()
+        self.verbs()
+        self.assertEqual(self.told(), [])
+        changed = {"command": "new-files"}
+        for servers, said in (
+            ({"store": self.STORE, "files": changed, "docs": self.FILES},
+             ["files changed in .mcp.json since you wrapped it. "
+              "To take the change over: mcp-nap wrap --project files"]),
+            ({"store": {**self.STORE, "env": {}}, "files": {"type": "http", "url": "https://x.example.com"},
+              "docs": self.FILES},
+             ["store, files changed in .mcp.json since you wrapped them. "
+              "To take the change over: mcp-nap wrap --project store files"]),
+            ({"store": self.STORE, "files": changed},
+             ["files changed in .mcp.json since you wrapped it. "
+              "To take the change over: mcp-nap wrap --project files",
+              "docs is no longer in .mcp.json, but your copy still starts. "
+              "To take it out: mcp-nap unwrap --project docs"]),
+            ({"store": self.STORE},
+             ["files, docs are no longer in .mcp.json, but your copies still start. "
+              "To take them out: mcp-nap unwrap --project files docs"]),
+        ):
+            with self.subTest(said=said):
+                self.share(servers)
+                self.assertEqual(self.told(), said)
+        sub = os.path.join(self.repo, "a")
+        os.mkdir(sub)
+        self.assertEqual(self.told(cwd=sub), said)
+        self.assertEqual(self.told(cwd=self.home), [])
+
+    def test_the_command_that_is_named_settles_it(self):
+        self.share({"store": self.STORE, "files": self.FILES})
+        self.wrap()
+        self.share({"store": {"command": "new-store"}})
+        self.verbs()
+        for line in self.told():
+            command = line.split(": mcp-nap ")[1].split()
+            self.assertEqual(self.nap(*command).returncode, 0, command)
+        self.verbs()
+        self.assertEqual((self.told(), list(self.local())), ([], ["store"]))
+
+    def test_a_copy_without_any_file_is_named_and_one_beside_a_broken_file_is_not(self):
+        self.share({"files": self.FILES})
+        self.wrap()
+        self.verbs()
+        shared = os.path.join(self.repo, ".mcp.json")
+        with open(shared, "w") as f:
+            f.write('{"mcpServers": {<<<<<<< HEAD')
+        self.assertEqual(self.told(), [])
+        os.remove(shared)
+        [line] = self.told()
+        self.assertRegex(line, "^files is no longer in .mcp.json")
+
+    def test_an_entry_of_my_own_is_never_named(self):
+        self.add_local("files", {"command": "my-files"})
+        self.share({"files": self.FILES})
+        self.assertEqual(self.told(), [])
+        self.share({})
+        self.assertEqual(self.told(), [])
+
+    def test_the_hook_says_it_after_what_it_wrapped(self):
+        self.write_config({"old": WrapNew.OLD})
+        self.nap("wrap")
+        self.share({"files": self.FILES})
+        self.wrap()
+        self.share({})
+        Remind.add(self, notes=WrapNew.NOTES)
+        said = json.loads(self.nap("wrap-new").stdout)["systemMessage"]
+        self.assertRegex(said, r"^mcp-nap: 1 new server .*\nmcp-nap: files is no longer in .mcp.json.*$")
+
+    def test_setup_names_the_shared_servers_and_wraps_none(self):
+        self.share({"store": self.STORE, "files": self.FILES, "two\nlines\x1b[2J": self.FILES,
+                    "mine": self.FILES, "remote": {"type": "http", "url": "https://mcp.example.com/mcp"}})
+        self.add_local("mine", {"command": "my-own"})
+        sub = os.path.join(self.repo, "a")
+        os.mkdir(sub)
+        said = "setup leaves the servers in this repo's .mcp.json alone (%s). " \
+               "To wrap those you approved: mcp-nap wrap --project"
+        for cwd in (self.repo, sub):
+            for args in ((), ("--yes",)):
+                with self.subTest(cwd=cwd, args=args):
+                    run = self.nap("setup", *args, cwd=cwd)
+                    self.assertEqual((run.returncode, run.stderr), (0, ""))
+                    self.assertIn(said % "store, files", run.stdout.splitlines())
+        self.assertEqual((list(self.local()), self.verbs()), (["mine"], []))
+        self.wrap("store")
+        self.assertIn(said % "files", self.nap("setup").stdout.splitlines())
+        self.wrap()
+        self.assertNotIn(".mcp.json", self.nap("setup").stdout)
+        self.assertNotIn(".mcp.json", self.nap("setup", cwd=self.home).stdout)
+
+    def test_undo_names_the_folders_that_still_have_copies(self):
+        other = os.path.join(os.path.realpath(self.home), "other")
+        self.git("init", "-q", other)
+        self.add_local("mine", self.FILES)
+        self.assertNotIn("--project", self.nap("setup", "--undo").stdout)
+        for folder in (self.repo, other):
+            self.share({"files": self.FILES}, folder)
+            self.wrap(cwd=folder)
+        copies = self.local()
+        said = "wrap --project made copies that setup does not undo. Run mcp-nap unwrap --project in: %s"
+        folders = [folder.replace(os.sep, "/") for folder in (other, self.repo)]
+        for args in (("--undo",), ("--undo", "--yes")):
+            with self.subTest(args=args):
+                run = self.nap("setup", *args, cwd=self.home)
+                self.assertEqual((run.returncode, run.stderr), (0, ""))
+                self.assertIn(said % ", ".join(folders), run.stdout.splitlines())
+        self.assertEqual(self.local(), copies)
+        self.nap("unwrap", "--project", cwd=other)
+        self.assertIn(said % folders[1], self.nap("setup", "--undo").stdout.splitlines())
+
     def test_a_copy_runs_the_server(self):
         server, tools = self.in_home("stand_in.py"), self.in_home("tools.json")
         with open(server, "w") as f:

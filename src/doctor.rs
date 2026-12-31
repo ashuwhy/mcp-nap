@@ -11,7 +11,7 @@ use std::path::Path;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
-use crate::config::{CLAUDE, CURSOR, VSCODE, choose, load, runner, say, stdio_words};
+use crate::config::{CLAUDE, CURSOR, VSCODE, choose, load, outdated_copies, runner, say, stdio_words};
 use crate::look::{self, Eye, mark};
 use crate::process::home;
 
@@ -75,6 +75,8 @@ struct Facts {
     sections: Vec<Section>,
     servers: Vec<Server>,
     copies: Vec<Copy>,
+    /// What outdated_copies says.
+    outdated: Vec<String>,
 }
 
 pub fn run(args: Vec<String>) -> Result<(), String> {
@@ -94,7 +96,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
     let (sections, servers) = configured();
     let copies = copies(&table, &servers);
     look::logo();
-    say(&report(&Facts { sections, servers, copies }));
+    say(&report(&Facts { sections, servers, copies, outdated: outdated_copies() }));
     Ok(())
 }
 
@@ -538,7 +540,7 @@ pub fn printable(name: &str) -> String {
 
 /// Everything doctor prints.
 fn report(facts: &Facts) -> String {
-    let Facts { sections, servers, copies } = facts;
+    let Facts { sections, servers, copies, .. } = facts;
     let placed = |place: Place| copies.iter().filter(|copy| copy.place == place).collect::<Vec<_>>();
     let mut lines = Vec::new();
     for section in sections {
@@ -611,7 +613,10 @@ fn report(facts: &Facts) -> String {
 }
 
 fn next_step(facts: &Facts) -> String {
-    let Facts { sections, servers, copies } = facts;
+    let Facts { sections, servers, copies, outdated } = facts;
+    if !outdated.is_empty() {
+        return outdated.join("\n");
+    }
     let bare = || {
         copies.iter().filter(|copy| copy.state == State::Bare && matches!(copy.place, Place::Under(_)))
     };
@@ -969,7 +974,7 @@ mod tests {
         let copy = |(place, server, state, kb, pid)| Copy { place, server, state, kb, pid };
         let sections = [CLAUDE, CURSOR]
             .map(|client| Section { title: client.title, config: "~/a.json".into(), restart: client.restart });
-        Facts { sections: sections.into(), servers, copies: copies.into_iter().map(copy).collect() }
+        Facts { sections: sections.into(), servers, copies: copies.into_iter().map(copy).collect(), outdated: Vec::new() }
     }
 
     #[test]
