@@ -695,13 +695,32 @@ fn main_checkout(top: &Path) -> Result<Option<PathBuf>, String> {
 }
 
 /// The path in a file of git's, which may have come with a downloaded folder. So one on another
-/// computer is an error, unless the folder it is written in is there too.
+/// computer is an error, unless the folder it is written in is on that same one.
 fn pointed_to(from: &Path, path: &str) -> Result<PathBuf, String> {
-    let path = from.join(path.trim());
-    if on_a_local_disk(&text(from)) && !on_a_local_disk(&text(&path)) {
+    let written = path.trim();
+    let path = from.join(written);
+    let here = text(from);
+    let elsewhere = if written.replace('/', "\\").starts_with(r"\\") {
+        let there = host(written);
+        // canonicalize writes a share as \\?\UNC\host\share.
+        on_a_local_disk(&here) || there.is_none() || there != host(&here.replacen(r"\\?\UNC\", r"\\", 1))
+    } else {
+        on_a_local_disk(&here) && !on_a_local_disk(&text(&path))
+    };
+    if elsewhere {
         return Err(format!("{} is on another computer, so it was not opened", printable(&text(&path))));
     }
     Ok(path)
+}
+
+/// The computer in //host/share. None for //?/UNC/host/share, in which Windows lets a .. go past
+/// the host, and for anything else without a plain name in both places.
+fn host(path: &str) -> Option<String> {
+    let path = path.replace('/', "\\").to_lowercase();
+    let mut parts = path.strip_prefix(r"\\")?.split('\\');
+    let mut name = || parts.next().filter(|part| !part.trim_matches(['.', '?', ' ']).is_empty());
+    let host = name()?;
+    name().map(|_| host.into())
 }
 
 /// Whether a key under "projects" in Claude Code's config stands for folder.
@@ -1617,6 +1636,26 @@ mod tests {
         let layout = Layout::of(text, &whole);
         assert!(layout.exact);
         assert_eq!(layout.write(&whole), text);
+    }
+
+    #[test]
+    fn a_checkout_on_a_share_can_name_its_own_host_only() {
+        for from in ["//nas/work/tree", r"\\nas\work\tree", r"\\?\UNC\nas\work\tree"] {
+            for path in ["../repo/.git", "//NAS/work/repo/.git", r"\\nas\other\.git"] {
+                assert!(pointed_to(Path::new(from), path).is_ok(), "{from} to {path}");
+            }
+            for path in [
+                "//evil/work/.git",
+                "///evil/work/.git",
+                "//nas@8080/work/.git",
+                "//nas/../evil/work/.git",
+                "//?/UNC/evil/work/.git",
+                "//?/UNC/nas/../evil/work/.git",
+                "//./UNC/nas/../evil/work/.git",
+            ] {
+                assert!(pointed_to(Path::new(from), path).is_err(), "{from} to {path}");
+            }
+        }
     }
 
     #[test]
