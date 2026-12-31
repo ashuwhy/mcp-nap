@@ -3269,6 +3269,50 @@ class ProjectWrap(unittest.TestCase):
         run = self.nap("wrap", "--project", cwd=tree)
         self.assertEqual((run.returncode, run.stderr), (1, "mcp-nap: no .mcp.json in %s\n" % bare))
 
+    def test_a_git_folder_on_another_computer_is_not_opened(self):
+        # .git can come with a downloaded folder, and Windows logs in to the host of a \\host\share
+        # that is opened. Elsewhere // is only /, so there the main checkout would be found.
+        self.share({"files": self.FILES})
+        tree = self.in_home("tree")
+        self.git("-C", self.repo, "-c", "user.name=t", "-c", "user.email=t@example.com",
+                 "commit", "-q", "--allow-empty", "-m", "first")
+        self.git("-C", self.repo, "worktree", "add", "-q", "-b", "tree", tree)
+        self.wrap(cwd=tree)
+        self.share({})
+        self.verbs()
+        self.assertEqual(len(self.told(cwd=tree)), 1)
+        pointer = os.path.join(tree, ".git")
+        with open(pointer) as f:
+            git = f.read().removeprefix("gitdir: ").strip()
+        shared = "//" + self.repo.replace(os.sep, "/").lstrip("/") + "/.git"
+        for path, text in ((os.path.join(git, "commondir"), shared),
+                           (pointer, "gitdir: //" + git.lstrip("/"))):
+            with self.subTest(path=path):
+                with open(path) as f:
+                    before = f.read()
+                with open(path, "w") as f:
+                    f.write(text + "\n")
+                self.verbs()
+                run = self.nap("unwrap", "--project", cwd=tree)
+                self.assertEqual((run.returncode, run.stdout, self.verbs()), (1, "", []))
+                self.assertRegex(run.stderr, "^mcp-nap: .*//.* is on another computer.*\n$")
+                self.assertEqual(self.told(cwd=tree), [])
+                with open(path, "w") as f:
+                    f.write(before)
+
+    @unittest.skipIf(os.name == "nt", "no mkfifo")
+    def test_without_a_copy_anywhere_the_hooks_do_not_look_into_the_repo(self):
+        git = self.in_home("git")
+        os.mkdir(git)
+        os.mkfifo(os.path.join(git, "commondir"))  # whoever reads it waits for ever
+        tree = self.in_home("tree")
+        os.mkdir(tree)
+        with open(os.path.join(tree, ".git"), "w") as f:
+            f.write("gitdir: %s\n" % git)
+        for command in ("wrap-new", "remind", "doctor"):
+            subprocess.run([NAP, command], env=self.env, cwd=tree, stdin=subprocess.DEVNULL,
+                           capture_output=True, check=True, timeout=10)
+
     def test_outside_of_git_the_folder_itself_counts(self):
         plain = os.path.join(os.path.realpath(self.home), "plain")
         os.makedirs(os.path.join(plain, "sub"))

@@ -12,7 +12,7 @@ use serde_json::ser::{PrettyFormatter, Serializer};
 use serde_json::value::RawValue;
 use serde_json::{Deserializer, Map, Value, json};
 
-use crate::doctor::{printable, project_servers, split, stem};
+use crate::doctor::{on_a_local_disk, printable, project_servers, split, stem};
 use crate::look;
 use crate::process::{cut_loose, find, home, on_path, pathext};
 use crate::proxy::{cache_folder, fnv, private_folder};
@@ -680,17 +680,28 @@ fn project() -> Result<(PathBuf, Vec<PathBuf>), String> {
         return Ok((here, Vec::new()));
     };
     let below = here.ancestors().take_while(|folder| *folder != top).map(PathBuf::from).collect();
-    Ok((main_checkout(top).unwrap_or_else(|| top.into()), below))
+    Ok((main_checkout(top)?.unwrap_or_else(|| top.into()), below))
 }
 
 /// For the top of a worktree the top of the main checkout, or the bare repo itself. None for
 /// anything else: .git is a folder there, or in a submodule names a repo without a commondir.
-fn main_checkout(top: &Path) -> Option<PathBuf> {
-    let pointer = fs::read_to_string(top.join(".git")).ok()?;
-    let git = top.join(pointer.strip_prefix("gitdir:")?.trim());
-    let common = fs::read_to_string(git.join("commondir")).ok()?;
-    let common = real(&git.join(common.trim()));
-    if common.ends_with(".git") { common.parent().map(PathBuf::from) } else { Some(common) }
+fn main_checkout(top: &Path) -> Result<Option<PathBuf>, String> {
+    let pointer = fs::read_to_string(top.join(".git")).unwrap_or_default();
+    let Some(git) = pointer.strip_prefix("gitdir:") else { return Ok(None) };
+    let git = pointed_to(top, git)?;
+    let Ok(common) = fs::read_to_string(git.join("commondir")) else { return Ok(None) };
+    let common = real(&pointed_to(&git, &common)?);
+    Ok(if common.ends_with(".git") { common.parent().map(PathBuf::from) } else { Some(common) })
+}
+
+/// The path in a file of git's, which may have come with a downloaded folder. So one on another
+/// computer is an error, unless the folder it is written in is there too.
+fn pointed_to(from: &Path, path: &str) -> Result<PathBuf, String> {
+    let path = from.join(path.trim());
+    if on_a_local_disk(&text(from)) && !on_a_local_disk(&text(&path)) {
+        return Err(format!("{} is on another computer, so it was not opened", printable(&text(&path))));
+    }
+    Ok(path)
 }
 
 /// Whether a key under "projects" in Claude Code's config stands for folder.
@@ -742,7 +753,12 @@ fn local_servers(claude: &Config, root: &Path) -> Entry {
 /// entry is gone, with the command that settles it.
 pub fn outdated_copies() -> Vec<String> {
     // A hook runs this too, so what it cannot read is not worth a word.
-    let (Ok((root, _)), Ok(claude)) = (project(), load(&CLAUDE)) else { return Vec::new() };
+    let Ok(claude) = load(&CLAUDE) else { return Vec::new() };
+    let mut entries = project_servers(&claude.text).into_iter().flat_map(|(_, servers)| servers);
+    if !entries.any(|(_, entry)| ProjectCopy::of(&entry).is_some()) {
+        return Vec::new();
+    }
+    let Ok((root, _)) = project() else { return Vec::new() };
     let local = local_servers(&claude, &root);
     let copies: Vec<_> = local.iter().filter_map(|(name, entry)| Some((name, ProjectCopy::of(entry)?))).collect();
     if copies.is_empty() {
