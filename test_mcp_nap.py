@@ -1284,7 +1284,8 @@ class Help(unittest.TestCase):
         for args in (["wrap", "--idle"], ["wrap", "--idle", "soon"], ["wrap", "--idle", "-5"],
                      ["wrap", "--client"], ["wrap", "--frobnicate"], ["setup", "--frobnicate"],
                      ["doctor", "--frobnicate"],
-                     ["files", "--idle", "soon", "--", "npx"], ["files", "--reauth", "--", "npx"]):
+                     ["files", "--idle", "soon", "--", "npx"], ["files", "--reauth", "--", "npx"],
+                     ["files", "--from", "--", "npx"], ["wrap", "--project", "--frobnicate"]):
             with self.subTest(args=args):
                 run = subprocess.run([NAP, *args], capture_output=True,
                                      text=True, timeout=30)
@@ -1294,28 +1295,75 @@ class Help(unittest.TestCase):
 
 # Writes ~/.claude.json the way Claude Code 2.1.322 does: remove then add-json moves the
 # entry to the end, the JSON is stored as given in UTF-8, 2-space indent, no trailing newline.
-# As 2.1.358 does, add-json refuses some entries that remove takes out without complaint.
+# As 2.1.358 does, add-json refuses some entries that remove takes out without complaint, and in
+# local scope it writes args to an entry without them and drops the keys it does not know. That
+# scope is kept under the top of the repo, for a worktree the main checkout's, and outside of git
+# under the folder itself. get shows a server of .mcp.json with the status that
+# ~/claude-statuses.json has for it, and a local entry of that name in its place.
 FAKE_CLAUDE = r"""#!%s
-import json, os, re, sys
+import json, os, re, subprocess, sys, unicodedata
+sys.stdout.reconfigure(encoding="utf-8")
 home = os.environ.get("CLAUDE_CONFIG_DIR") or os.environ["HOME"]
 path = os.path.join(home, ".claude.json")
 with open(os.path.join(os.environ["HOME"], "claude-calls.log"), "a") as log:
     log.write(json.dumps(sys.argv[1:]) + "\n")
 args = sys.argv[1:]
-assert args[:1] == ["mcp"] and args[2:4] == ["-s", "user"], args
+assert args[:1] == ["mcp"], args
+
+def git(asked):
+    return subprocess.run(["git", "rev-parse", "--path-format=absolute", asked],
+                          capture_output=True, encoding="utf-8").stdout.strip()
+
+def project():
+    own, common = git("--git-dir"), git("--git-common-dir")
+    if own != common:
+        top = os.path.dirname(common) if os.path.basename(common) == ".git" else common
+    else:
+        top = git("--show-toplevel") or os.getcwd()
+    return unicodedata.normalize("NFC", os.path.realpath(top).replace(os.sep, "/"))
+
+def shared():
+    found, folder = {}, os.path.realpath(os.getcwd())
+    while True:
+        if os.path.exists(os.path.join(folder, ".mcp.json")):
+            with open(os.path.join(folder, ".mcp.json"), encoding="utf-8") as f:
+                found = {**json.load(f)["mcpServers"], **found}
+        if folder == os.path.dirname(folder):
+            return found
+        folder = os.path.dirname(folder)
+
 with open(path, encoding="utf-8") as f:
-    config = json.load(f)
+    config = whole = json.load(f)
+if args[1] == "get":
+    [name] = args[2:]
+    status = "\u2714 Connected"
+    if name in config.get("projects", {}).get(project(), {}).get("mcpServers", {}):
+        scope = "Local config (private to you in this project)"
+    elif name in shared():
+        scope = "Project config (shared via .mcp.json)"
+        with open(os.path.join(os.environ["HOME"], "claude-statuses.json"), encoding="utf-8") as f:
+            status = json.load(f)[name]
+    elif name in config.get("mcpServers", {}):
+        scope = "User config (available in all your projects)"
+    else:
+        sys.exit('No MCP server named "%%s". Configured servers: ' %% name)
+    print("%%s:\n  Scope: %%s\n  Status: %%s\n  Type: stdio" %% (name, scope, status))
+    sys.exit()
+assert args[2:4] in (["-s", "user"], ["-s", "local"]), args
+scope, name = args[3:5]
+if scope == "local":
+    config = config.setdefault("projects", {}).setdefault(project(), {})
 servers = config.setdefault("mcpServers", {})
 if args[1] == "remove":
-    if args[4] not in servers:
-        sys.exit("No user-scoped MCP server found with name: " + args[4])
-    del servers[args[4]]
+    if name not in servers:
+        sys.exit("No %%s-scoped MCP server found with name: %%s" %% (scope, name))
+    del servers[name]
 elif args[1] == "add-json":
-    if args[4] in servers:
-        sys.exit("MCP server %%s already exists in user config" %% args[4])
+    if name in servers:
+        sys.exit("MCP server %%s already exists in %%s config" %% (name, scope))
     entry = json.loads(args[5])
-    if not re.fullmatch("[A-Za-z0-9_-]+", args[4]):
-        sys.exit("Invalid name " + args[4])
+    if not re.fullmatch("[A-Za-z0-9_-]+", name):
+        sys.exit("Invalid name " + name)
     if not all(isinstance(value, str) for value in entry.get("env", {}).values()):
         sys.exit("Invalid configuration: env values must be strings")
     if entry.get("command") == "":
@@ -1324,11 +1372,15 @@ elif args[1] == "add-json":
         sys.exit("Invalid configuration: timeout: expected int")
     if not isinstance(entry.get("alwaysLoad", True), bool):
         sys.exit("Invalid configuration: alwaysLoad: expected boolean")
-    servers[args[4]] = entry
+    if scope == "local":
+        known = ("type", "command", "args", "env", "timeout", "alwaysLoad")
+        entry = {key: entry[key] for key in known if key in entry}
+        entry.setdefault("args", [])
+    servers[name] = entry
 else:
     sys.exit("unknown command")
 with open(path, "w", encoding="utf-8") as f:
-    f.write(json.dumps(config, indent=2, ensure_ascii=False))
+    f.write(json.dumps(whole, indent=2, ensure_ascii=False))
 """ % sys.executable
 
 LAZY = "/home/me/.local/bin/mcp-lazy"
@@ -2927,6 +2979,461 @@ class CutOff(unittest.TestCase):
         self.assert_no_secret_in_the_record()
         self.assertEqual(self.message(), self.BACK_MESSAGE + "\n" + self.NEW_MESSAGE)
         self.assert_napping(self.servers()["notes"], "notes", self.NOTES)
+
+
+class ProjectWrap(unittest.TestCase):
+    """wrap --project and unwrap --project, for the servers in a repo's .mcp.json."""
+
+    write_config = WrapUnwrap.write_config
+    servers = WrapUnwrap.servers
+    claude_calls = WrapUnwrap.claude_calls
+    backups = WrapUnwrap.backups
+    cut_claude = CutOff.cut_claude
+    in_home = CutOff.in_home
+    release = CutOff.release
+    hang_at = CutOff.hang_at
+    tree = WrapNew.tree
+
+    STORE = {"command": "npx", "args": ["-y", "play-store", "--key=${STORE_KEY}"],
+             "env": {"REGION": "${REGION:-eu}"}}
+    FILES = {"type": "stdio", "command": "files-mcp"}
+    CONNECTED = "\u2714 Connected"
+    PENDING = "\u23f8 Pending approval (run `claude` here and approve when asked)"
+
+    def setUp(self):
+        WrapUnwrap.setUp(self)
+        self.write_config({})
+        self.repo = os.path.join(os.path.realpath(self.home), "repo")
+        self.git("init", "-q", self.repo)
+
+    def git(self, *args):
+        subprocess.run(["git", *args], env=self.env, check=True, capture_output=True, timeout=60)
+
+    def nap(self, *args, cwd=None):
+        return subprocess.run([NAP, *args], env=self.env, cwd=cwd or self.repo, stdin=subprocess.DEVNULL,
+                              capture_output=True, encoding="utf-8", timeout=60)
+
+    def share(self, servers, folder=None, **statuses):
+        """Writes .mcp.json. Claude Code shows its servers as connected, but for statuses."""
+        with open(os.path.join(folder or self.repo, ".mcp.json"), "w", encoding="utf-8") as f:
+            f.write(json.dumps({"mcpServers": servers}, indent=4))
+        with open(self.in_home("claude-statuses.json"), "w", encoding="utf-8") as f:
+            json.dump({**dict.fromkeys(servers, self.CONNECTED), **statuses}, f)
+
+    def shared_file(self):
+        with open(os.path.join(self.repo, ".mcp.json"), "rb") as f:
+            return f.read()
+
+    def local(self, folder=None):
+        """What Claude Code keeps for a repo in local scope."""
+        with open(self.config, encoding="utf-8") as f:
+            projects = json.load(f)["projects"]
+        return projects.get((folder or self.repo).replace(os.sep, "/"), {}).get("mcpServers", {})
+
+    def add_local(self, name, entry):
+        subprocess.run([sys.executable, self.in_home(os.path.join("bin", "claude")), "mcp", "add-json",
+                        "-s", "local", name, json.dumps(entry)], env=self.env, cwd=self.repo, check=True)
+        os.remove(self.in_home("claude-calls.log"))
+
+    def wrap(self, *args, cwd=None):
+        run = self.nap("wrap", "--project", *args, cwd=cwd)
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+        return run.stdout
+
+    def verbs(self):
+        """The calls of claude since the last look, as verb and server."""
+        calls = [(call[1], call[-1] if call[1] != "add-json" else call[4]) for call in self.claude_calls()]
+        if calls:
+            os.remove(self.in_home("claude-calls.log"))
+        return calls
+
+    def own_words(self, entry):
+        return entry["args"][entry["args"].index("--") + 1:]
+
+    def test_a_shared_server_gets_a_private_copy_that_sleeps(self):
+        self.share({"play-store": self.STORE, "files": self.FILES})
+        shared = self.shared_file()
+        said = self.wrap()
+        self.assertIn("\nwrapped: play-store, files\n", "\n" + said)
+        copy = self.local()["play-store"]
+        self.assertEqual(os.path.basename(copy["command"]).split(".")[0], "mcp-nap")
+        self.assertEqual(copy, {"command": copy["command"], "env": self.STORE["env"],
+                                "args": ["play-store", "--from", ".mcp.json", "--", "npx",
+                                         *self.STORE["args"]]})
+        self.assertEqual(self.own_words(self.local()["files"]), ["files-mcp"])
+        self.assertEqual(self.shared_file(), shared)
+        self.assertEqual((self.servers(), self.backups()), ({}, []))
+
+    def test_unwrap_takes_the_copies_out_and_nothing_else(self):
+        self.share({"play-store": self.STORE, "files": self.FILES})
+        shared = self.shared_file()
+        self.add_local("mine", self.FILES)
+        self.add_local("napping", {"command": NAP, "args": ["napping", "--", "npx", "--from", ".mcp.json"]})
+        own = self.local()
+        self.wrap()
+        run = self.nap("unwrap", "--project", "files")
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+        self.assertIn("unwrapped: files\n", run.stdout)
+        self.assertEqual(set(self.local()), {"mine", "napping", "play-store"})
+        run = self.nap("unwrap", "--project")
+        self.assertIn("unwrapped: play-store\n", run.stdout)
+        self.assertEqual((self.local(), self.shared_file(), self.backups()), (own, shared, []))
+        self.assertIn("nothing to unwrap", self.nap("unwrap", "--project").stdout)
+        self.assertIn("left mine alone: ", self.nap("unwrap", "--project", "mine").stdout)
+        self.assertEqual(self.local(), own)
+
+    def test_unwrap_works_after_the_team_took_the_server_out(self):
+        self.share({"files": self.FILES})
+        self.wrap()
+        for left in ("no server", "no file"):
+            with self.subTest(left=left):
+                if left == "no server":
+                    self.share({})
+                    self.assertEqual(self.nap("unwrap", "--project", "files", "--dry-run").stdout,
+                                     "would unwrap: files\n")
+                else:
+                    os.remove(os.path.join(self.repo, ".mcp.json"))
+                    self.assertEqual(self.nap("unwrap", "--project", "files").returncode, 0)
+                    self.assertEqual(self.local(), {})
+
+    def test_only_a_server_that_claude_code_shows_as_connected_is_copied(self):
+        # A local entry starts without the approval question, so anything else has to mean no.
+        statuses = {
+            "pending": self.PENDING,
+            "rejected": "\u2718 Rejected (see disabledMcpjsonServers in settings)",
+            "failed": "\u2718 Failed to connect",
+            "newer": "\u2714 Not Connected",
+            "wordy": "\u2714 Connected (pending approval)",
+            "silent": "",
+        }
+        self.share({**dict.fromkeys(statuses, self.FILES), "good": self.FILES}, **statuses)
+        said = self.wrap()
+        self.assertEqual(list(self.local()), ["good"])
+        for name, status in statuses.items():
+            [line] = [line for line in said.splitlines() if line.startswith("left %s alone: " % name)]
+            self.assertIn(status[2:], line)
+        self.assertEqual({name for verb, name in self.verbs() if verb == "add-json"}, {"good"})
+
+    def test_an_answer_about_an_entry_from_elsewhere_is_no_approval(self):
+        # ~/.mcp.json is above the repo. With a claude that reads no .mcp.json the user's own
+        # server of that name answers, and is connected.
+        self.share({"files": self.FILES})
+        self.write_config({"files": self.FILES})
+        with open(self.in_home(os.path.join("bin", "claude")), "w") as f:
+            f.write(FAKE_CLAUDE.replace("elif name in shared():", "elif False:"))
+        self.assertIn("left files alone: ", self.wrap())
+        self.assertEqual(self.local(), {})
+
+    def test_an_entry_of_my_own_is_neither_asked_about_nor_replaced(self):
+        self.share({"files": self.FILES, "napping": self.FILES})
+        self.add_local("files", {"command": "my-files"})
+        self.add_local("napping", {"command": NAP, "args": ["napping", "--", "files-mcp"]})
+        own = self.local()
+        for args in ((), ("files", "napping"), ("--idle", "5")):
+            with self.subTest(args=args):
+                said = self.wrap(*args)
+                self.assertIn("left files alone: ", said)
+                self.assertIn("left napping alone: ", said)
+                self.assertEqual((self.local(), self.verbs()), (own, []))
+
+    def test_servers_that_cannot_be_copied_are_left_alone_and_not_started(self):
+        self.share({
+            "remote": {"type": "http", "url": "https://mcp.example.com/mcp"},
+            "events": {"type": "sse", "url": "https://sse.example.com"},
+            "napping": {"command": "uvx", "args": ["mcp-nap", "napping", "--", "npx"]},
+            "--help": self.FILES,
+            "two\nwrapped: \x1b[2Jlines": self.FILES,
+            "numbers": {"command": "x", "env": {"PORT": 1}},
+        })
+        said = self.wrap()
+        self.assertIn("left remote alone: http server\n", said)
+        self.assertIn("left events alone: sse server\n", said)
+        self.assertIn("left napping alone: already runs through mcp-nap\n", said)
+        for name in ("--help", "two?wrapped: ?[2Jlines", "numbers"):
+            self.assertIn("left %s alone: `claude mcp add-json` would not take it back\n" % name, said)
+        self.assertIn("nothing to wrap\n", said)
+        self.assertEqual((self.local(), self.verbs()), ({}, []))
+
+    def test_a_copy_of_an_entry_that_did_not_change_is_not_touched(self):
+        # add-json keeps no cwd or description, and that alone is no change.
+        self.share({"store": {**self.STORE, "cwd": "/tmp", "description": "d", "timeout": 5000,
+                              "alwaysLoad": True},
+                    "files": self.FILES})
+        self.wrap("--idle", "60")
+        copies = self.local()
+        self.verbs()
+        for args in ((), ("store", "files"), ("--idle", "60")):
+            with self.subTest(args=args):
+                said = self.wrap(*args)
+                self.assertIn("left store alone: ", said)
+                self.assertIn("nothing to wrap\n", said)
+                self.assertEqual((self.local(), self.verbs()), (copies, []))
+
+    def test_a_copy_of_an_entry_that_changed_is_replaced_and_keeps_its_idle_time(self):
+        self.share({"store": self.STORE, "files": self.FILES})
+        self.wrap("--idle", "60")
+        self.verbs()
+        store = self.STORE
+        for change in ({"command": "bunx"}, {"args": ["play-store@2"]}, {"env": {"REGION": "us"}},
+                       {"timeout": 9000}, {"alwaysLoad": True}):
+            with self.subTest(change=change):
+                store = {**store, **change}  # so that only this one is new
+                self.share({"store": store, "files": self.FILES})
+                self.assertIn("wrapped: store\n", self.wrap())
+                self.assertEqual(self.verbs(), [("remove", "store"), ("get", "store"), ("add-json", "store")])
+                copy = self.local()["store"]
+                self.assertEqual(self.own_words(copy), [store["command"], *store["args"]])
+                self.assertEqual({key: copy.get(key) for key in ("env", "timeout", "alwaysLoad")},
+                                 {key: store.get(key) for key in ("env", "timeout", "alwaysLoad")})
+                self.assertEqual(copy["args"][copy["args"].index("--idle") + 1], "60")
+
+    def test_another_idle_time_replaces_the_copy(self):
+        self.share({"files": self.FILES})
+        self.wrap()
+        self.assertNotIn("--idle", self.local()["files"]["args"])
+        self.assertIn("wrapped: files\n", self.wrap("--idle", "0"))
+        args = self.local()["files"]["args"]
+        self.assertEqual(args[args.index("--idle") + 1], "0")
+        self.assertLess(args.index("--idle"), args.index("--"))
+
+    def test_a_changed_entry_that_is_not_approved_any_more_loses_its_copy(self):
+        self.share({"files": self.FILES})
+        self.wrap()
+        self.share({"files": {"command": "other"}}, files=self.PENDING)
+        said = self.wrap()
+        self.assertRegex(said, r"(?m)^left files alone: .*Pending approval.*older copy")
+        self.assertIn("Restart open Claude Code sessions", said)
+        self.assertEqual(self.local(), {})
+
+    def test_an_entry_that_is_a_url_now_loses_its_copy(self):
+        self.share({"files": self.FILES})
+        self.wrap()
+        self.share({"files": {"type": "http", "url": "https://mcp.example.com/mcp"}})
+        before = self.tree()
+        self.assertRegex(self.nap("wrap", "--project", "--dry-run").stdout,
+                         r"(?m)^left files alone: http server.*older copy")
+        self.assertEqual(self.tree(), before)
+        self.assertRegex(self.wrap(), r"(?m)^left files alone: http server.*older copy")
+        self.assertEqual(self.local(), {})
+
+    def test_browser_servers_stay_on_after_their_first_call(self):
+        self.share({"web": {"command": "npx", "args": ["-y", "@playwright/mcp@latest"]}})
+        self.assertIn("web: holds a browser", self.wrap())
+        self.assertEqual(self.local()["web"]["args"][:3], ["web", "--idle", "0"])
+
+    def test_every_folder_of_a_repo_is_that_repo(self):
+        self.share({"files": self.FILES})
+        self.git("-C", self.repo, "-c", "user.name=t", "-c", "user.email=t@example.com",
+                 "commit", "-q", "--allow-empty", "-m", "first")
+        sub = os.path.join(self.repo, "a", "b")
+        os.makedirs(sub)
+        inside = os.path.join(self.repo, ".worktrees", "one")
+        outside = os.path.join(self.home, "two")
+        for n, tree in enumerate((inside, outside)):
+            self.git("-C", self.repo, "worktree", "add", "-q", "-b", "tree%d" % n, tree)
+            # The same file, as another branch has it.
+            with open(os.path.join(tree, ".mcp.json"), "w") as f:
+                json.dump({"mcpServers": {"files": {"command": "of-that-branch"}}}, f)
+        folders = [sub, inside, outside]
+        if os.name != "nt":
+            os.symlink(sub, self.in_home("link"))
+            folders.append(self.in_home("link"))
+        for folder in folders:
+            with self.subTest(folder=folder):
+                self.assertIn("wrapped: files\n", self.wrap(cwd=folder))
+                self.assertEqual(self.own_words(self.local()["files"]), ["files-mcp"])
+                self.assertIn("unwrapped: files\n", self.nap("unwrap", "--project", cwd=folder).stdout)
+                self.assertEqual(self.local(), {})
+
+    def test_a_repo_inside_a_repo_has_its_own_servers(self):
+        self.share({"files": self.FILES})
+        inner = os.path.join(self.repo, "vendor", "inner")
+        self.git("init", "-q", inner)
+        run = self.nap("wrap", "--project", cwd=inner)
+        self.assertEqual((run.returncode, run.stdout), (1, ""))
+        self.assertEqual(run.stderr, "mcp-nap: no .mcp.json in %s\n" % inner)
+        self.share({"files": {"command": "inner-files"}}, inner)
+        self.wrap(cwd=inner)
+        self.assertEqual(self.own_words(self.local(inner)["files"]), ["inner-files"])
+        self.assertEqual(self.local(), {})
+
+    def test_a_worktree_of_a_bare_repo_has_no_file_to_wrap(self):
+        # Claude Code keeps local servers under the bare folder, and no .mcp.json is in there. The
+        # one in the worktree is that branch's alone, and a copy would hold in every other too.
+        bare, tree = os.path.join(os.path.realpath(self.home), "bare.git"), self.in_home("tree")
+        self.git("-C", self.repo, "-c", "user.name=t", "-c", "user.email=t@example.com",
+                 "commit", "-q", "--allow-empty", "-m", "first")
+        self.git("clone", "-q", "--bare", self.repo, bare)
+        self.git("-C", bare, "worktree", "add", "-q", "-b", "tree", tree)
+        self.share({"files": self.FILES}, tree)
+        run = self.nap("wrap", "--project", cwd=tree)
+        self.assertEqual((run.returncode, run.stderr), (1, "mcp-nap: no .mcp.json in %s\n" % bare))
+
+    def test_outside_of_git_the_folder_itself_counts(self):
+        plain = os.path.join(os.path.realpath(self.home), "plain")
+        os.makedirs(os.path.join(plain, "sub"))
+        self.share({"files": self.FILES}, plain)
+        self.assertNotEqual(self.nap("wrap", "--project", cwd=os.path.join(plain, "sub")).returncode, 0)
+        self.wrap(cwd=plain)
+        self.assertEqual(list(self.local(plain)), ["files"])
+
+    @unittest.skipUnless(sys.platform == "darwin", "only macOS finds a folder by either spelling")
+    def test_a_folder_whose_name_is_stored_decomposed_is_found_again(self):
+        # Finder stores an umlaut as two characters, and Claude Code's key has it as one.
+        self.repo = os.path.join(os.path.realpath(self.home), "u\u0308ber")
+        self.git("init", "-q", self.repo)
+        self.share({"files": self.FILES})
+        self.wrap()
+        self.verbs()
+        self.assertIn("nothing to wrap\n", self.wrap())
+        self.assertEqual(self.verbs(), [])
+        self.assertIn("unwrapped: files\n", self.nap("unwrap", "--project").stdout)
+
+    def test_a_name_that_a_nearer_file_has_too_is_left_alone(self):
+        # Claude Code reads both files and takes the nearer entry, which a copy would hide.
+        sub = os.path.join(self.repo, "app", "web")
+        os.makedirs(sub)
+        nearer = os.path.join(self.repo, "app")
+        self.share({"files": {"command": "app-files"}}, nearer)
+        self.share({"files": self.FILES, "store": self.STORE})
+        said = self.wrap(cwd=sub)
+        self.assertIn("left files alone: %s" % os.path.join(nearer, ".mcp.json"), said)
+        self.assertEqual(list(self.local()), ["store"])
+
+    def test_named_servers_only(self):
+        self.share({"store": self.STORE, "files": self.FILES})
+        self.assertIn("wrapped: files\n", self.wrap("files", "files"))
+        self.assertEqual(list(self.local()), ["files"])
+        self.verbs()
+        for command, where in (("wrap", os.path.join(self.repo, ".mcp.json")), ("unwrap", self.repo)):
+            with self.subTest(command=command):
+                run = self.nap(command, "--project", "files", "nope", "never")
+                self.assertEqual((run.returncode, run.stdout), (1, ""))
+                self.assertRegex(run.stderr, r"^mcp-nap: no .*%s.* named nope, never\n$" % re.escape(where))
+        self.assertEqual((list(self.local()), self.verbs()), (["files"], []))
+
+    def test_dry_run_writes_nothing_and_starts_nothing(self):
+        self.share({"store": self.STORE, "files": self.FILES})
+        before = self.tree()
+        said = self.nap("wrap", "--project", "--dry-run").stdout
+        self.assertIn("would wrap: store, files\n", said)
+        self.assertIn("approved", said)
+        self.assertEqual(self.tree(), before)
+        self.wrap()
+        before = self.tree()
+        self.assertEqual(self.nap("unwrap", "--project", "--dry-run").stdout, "would unwrap: store, files\n")
+        self.assertEqual(self.tree(), before)
+
+    def test_it_does_not_go_with_a_client(self):
+        self.share({"files": self.FILES})
+        for command in ("wrap", "unwrap"):
+            run = self.nap(command, "--project", "--client", "cursor")
+            self.assertEqual((run.returncode, run.stdout), (1, ""))
+            self.assertRegex(run.stderr, r"^mcp-nap: .*--project.*--client.*\n$")
+
+    def test_all_servers_are_asked_about_at_the_same_time(self):
+        # A server that never answers holds claude mcp get for 30 s.
+        names = ["one", "two", "three"]
+        self.share(dict.fromkeys(names, self.FILES))
+        with open(self.in_home(os.path.join("bin", "claude")), "w") as f:
+            f.write(FAKE_CLAUDE.replace("    [name] = args[2:]\n", """    [name] = args[2:]
+    import time
+    here = os.path.join(os.environ["HOME"], "asked-")
+    open(here + name, "w").close()
+    deadline = time.monotonic() + 20
+    while not all(os.path.exists(here + other) for other in %r):
+        if time.monotonic() > deadline:
+            sys.exit("asked alone")
+        time.sleep(0.01)
+""" % names))
+        self.assertIn("wrapped: one, two, three\n", self.wrap())
+
+    def test_one_that_claude_refuses_does_not_stop_the_others(self):
+        self.share({"store": self.STORE, "files": self.FILES})
+        self.cut_claude({"verb": "add-json", "name": "store", "do": "fail"})
+        run = self.nap("wrap", "--project")
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("wrapped: files\n", run.stdout)
+        self.assertRegex(run.stderr, r"^mcp-nap: .*add-json store failed.*boom\n$")
+        self.assertEqual(list(self.local()), ["files"])
+
+    def test_a_copy_that_claude_does_not_remove_stays_as_it_is(self):
+        self.share({"store": self.STORE, "files": self.FILES})
+        self.wrap()
+        copies = self.local()
+        self.share({"store": {"command": "new-store"}, "files": {"command": "new-files"}})
+        self.cut_claude({"verb": "remove", "name": "store", "do": "fail", "times": 2})
+        run = self.nap("wrap", "--project")
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("wrapped: files\n", run.stdout)
+        self.assertRegex(run.stderr, r"^mcp-nap: .*remove store failed.*boom\n$")
+        self.assertEqual(self.local()["store"], copies["store"])
+        run = self.nap("unwrap", "--project")
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("unwrapped: files\n", run.stdout)
+        self.assertEqual(self.local(), {"store": copies["store"]})
+
+    def test_it_waits_for_a_run_that_has_a_server_out(self):
+        self.write_config({"notes": WrapNew.NOTES})
+        self.share({"files": self.FILES})
+        first = self.hang_at("add-json", "notes", "wrap", "notes")
+        second = subprocess.Popen([NAP, "wrap", "--project"], env=self.env, cwd=self.repo,
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, encoding="utf-8")
+        self.addCleanup(second.stdout.close)
+        self.addCleanup(second.wait, 30)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            second.wait(1)
+        self.assertNotIn("get", [call[1] for call in self.claude_calls()])
+        self.release("go")
+        self.assertEqual(first.wait(30), 0)
+        self.assertIn("wrapped: files\n", second.communicate(timeout=30)[0])
+        self.assertEqual((list(self.servers()), list(self.local())), (["notes"], ["files"]))
+
+    def test_a_server_of_mine_added_before_still_counts_as_new(self):
+        # A backup is what tells wrap-new which servers were left bare on purpose.
+        self.write_config({"old": WrapNew.OLD})
+        self.nap("wrap")
+        Remind.add(self, notes=WrapNew.NOTES)
+        self.share({"files": self.FILES})
+        self.wrap()
+        self.assertIn("(notes)", self.nap("wrap-new").stdout)
+
+    def test_the_hook_leaves_shared_servers_alone(self):
+        self.write_config({"old": WrapNew.OLD})
+        self.nap("wrap")
+        self.share({"files": self.FILES})
+        before = self.tree()
+        run = self.nap("wrap-new")
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+        self.assertEqual((self.tree(), self.local()), (before, {}))
+
+    def test_a_copy_runs_the_server(self):
+        server, tools = self.in_home("stand_in.py"), self.in_home("tools.json")
+        with open(server, "w") as f:
+            f.write(STAND_IN)
+        with open(tools, "w") as f:
+            json.dump(DRAFT_V1, f)
+        self.share({"stand-in": {"command": sys.executable, "args": [server, tools]}})
+        self.wrap()
+        entry = self.local()["stand-in"]
+        messages = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "clientInfo": {"name": "test", "version": "0"}}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+             "params": {"name": "createDraft", "arguments": {"to": "a@example.com"}}}]
+        proc = subprocess.Popen([entry["command"], *entry["args"]], env=self.env, encoding="utf-8",
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(proc.stdin.close)
+        proc.stdin.write("".join(json.dumps(message) + "\n" for message in messages))
+        proc.stdin.flush()
+        reply = {}
+        while reply.get("id") != 2:
+            reply = json.loads(proc.stdout.readline())
+        self.assertEqual(reply["result"]["content"][0]["text"], "called a@example.com")
 
 
 class SetupReminder(unittest.TestCase):

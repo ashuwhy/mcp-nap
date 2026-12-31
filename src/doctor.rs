@@ -241,6 +241,7 @@ fn configured() -> (Vec<Section>, Vec<Server>) {
             let wrappable = choose("wrap", &client, &config, &[], None).changed;
             let listed = config.servers.iter().map(|(name, entry)| (name, entry, true));
             let projects = if client.title == CLAUDE.title { project_servers(&config.text) } else { Vec::new() };
+            let projects: Vec<_> = projects.into_iter().map(|(_, servers)| servers).collect();
             let unlisted = projects.iter().flatten().map(|(name, entry)| (name, entry, false));
             for (name, entry, listed) in listed.chain(unlisted) {
                 let remote = entry.get("url").is_some() || entry.get("type").is_some_and(|kind| kind != "stdio");
@@ -268,18 +269,19 @@ fn configured() -> (Vec<Section>, Vec<Server>) {
     (sections, servers)
 }
 
-/// What `claude mcp add` keeps for one project each, in the same file as the user's servers.
-fn project_servers(text: &str) -> Vec<Map<String, Value>> {
+/// What `claude mcp add` keeps for one project each, in the same file as the user's servers, with
+/// the project's folder.
+pub fn project_servers(text: &str) -> Vec<(String, Map<String, Value>)> {
     // Read a level at a time, because a prompt saved beside them can be JSON that serde_json
     // refuses.
     type Level<'a> = BTreeMap<String, &'a RawValue>;
     let whole: Level = serde_json::from_str(text).unwrap_or_default();
     let projects: Level = whole.get("projects").and_then(|raw| serde_json::from_str(raw.get()).ok()).unwrap_or_default();
-    let servers = |project: &&RawValue| {
+    let servers = |(folder, project): (String, &RawValue)| {
         let project: Level = serde_json::from_str(project.get()).ok()?;
-        serde_json::from_str(project.get("mcpServers")?.get()).ok()
+        Some((folder, serde_json::from_str(project.get("mcpServers")?.get()).ok()?))
     };
-    projects.values().filter_map(servers).collect()
+    projects.into_iter().filter_map(servers).collect()
 }
 
 fn short(path: &Path) -> String {
