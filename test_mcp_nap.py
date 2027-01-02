@@ -3420,6 +3420,19 @@ class ProjectWrap(unittest.TestCase):
         self.assertIn("unwrapped: files\n", run.stdout)
         self.assertEqual(self.local(), {"store": copies["store"]})
 
+    def test_a_copy_is_only_called_removed_once_it_is(self):
+        self.share({"files": self.FILES})
+        self.wrap()
+        copies = self.local()
+        self.share({"files": {"type": "http", "url": "https://mcp.example.com/mcp"}})
+        self.cut_claude({"verb": "remove", "name": "files", "do": "fail"})
+        run = self.nap("wrap", "--project")
+        self.assertEqual(run.returncode, 1)
+        self.assertRegex(run.stdout, r"(?m)^left files alone: http server")
+        self.assertNotRegex(run.stdout, "older copy|Restart")
+        self.assertRegex(run.stderr, r"^mcp-nap: .*remove files failed.*still in use.*boom\n$")
+        self.assertEqual(self.local(), copies)
+
     def test_it_waits_for_a_run_that_has_a_server_out(self):
         self.write_config({"notes": WrapNew.NOTES})
         self.share({"files": self.FILES})

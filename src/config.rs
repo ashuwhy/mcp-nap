@@ -865,7 +865,7 @@ fn wrap_project(
     let shared = shared_config(root)?;
     refuse_missing(names, &shared.servers, &format!("MCP server in {}", shared.path.display()))?;
     let nearer: Vec<Config> = below.iter().filter_map(|folder| shared_config(folder).ok()).collect();
-    let (mut ready, mut stale, mut browsers) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut ready, mut stale, mut unfit, mut browsers) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (name, entry) in shared.servers.iter().filter(|(name, _)| names.is_empty() || names.contains(name)) {
         let copy = match local.get(name).map(ProjectCopy::of) {
             Some(None) => {
@@ -887,7 +887,8 @@ fn wrap_project(
             stale.push(name.as_str());
         }
         match why {
-            Some(why) if copy.is_some() => say_left(name, &format!("{why}. {}", older_copy(dry_run))),
+            Some(why) if copy.is_some() && dry_run => say_left(name, &format!("{why}. Its older copy would be removed")),
+            Some(why) if copy.is_some() => unfit.push((name, why)),
             Some(why) => say_left(name, &why),
             None => {
                 browsers.append(&mut choice.browsers);
@@ -911,11 +912,19 @@ fn wrap_project(
     let claude = find_claude()?;
     let mut failed = Vec::new();
     // First, because `claude mcp get` shows a copy in place of the shared entry.
-    for name in &stale {
-        if let Err(err) = claude_mcp(&claude, Some(root), &["remove", "-s", "local", name], Stdio::null()) {
+    stale.retain(|name| {
+        let removed = claude_mcp(&claude, Some(root), &["remove", "-s", "local", name], Stdio::null());
+        if let Err(err) = &removed {
             failed.push(format!("claude mcp remove {name} failed, so its older copy is still in use: {err}"));
             ready.retain(|(known, _)| known != name);
         }
+        removed.is_ok()
+    });
+    let older = |name: &str| {
+        if stale.contains(&name) { ". Its older copy is removed, so the shared entry is in use" } else { "" }
+    };
+    for (name, why) in unfit {
+        say_left(name, &format!("{why}{}", older(name)));
     }
     if !ready.is_empty() {
         say("asking Claude Code which servers you approved, this starts each of those once");
@@ -929,8 +938,7 @@ fn wrap_project(
     let mut wrapped = Vec::new();
     for ((name, mut entry), answer) in ready.into_iter().zip(answers) {
         if let Err(why) = answer {
-            let older = if stale.contains(&name.as_str()) { format!(". {}", older_copy(false)) } else { String::new() };
-            say_left(&name, &format!("{why}{older}"));
+            say_left(&name, &format!("{why}{}", older(&name)));
             continue;
         }
         if let Some(args) = entry["args"].as_array_mut() {
@@ -957,10 +965,6 @@ fn wrap_project(
         say(CLAUDE.restart);
     }
     if failed.is_empty() { Ok(()) } else { Err(failed.join("\n")) }
-}
-
-fn older_copy(dry_run: bool) -> &'static str {
-    if dry_run { "Its older copy would be removed" } else { "Its older copy is removed, so the shared entry is in use" }
 }
 
 fn joined<'a>(names: impl IntoIterator<Item = &'a String>) -> String {
