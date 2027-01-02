@@ -4664,6 +4664,18 @@ class Doctor(unittest.TestCase):
         self.assertEqual(shown.count("is not plain JSON"), 3)
         self.assertNotIn("sk-live", shown)
 
+    @unittest.skipUnless(os.name == "nt", "asks PowerShell on Windows only")
+    def test_powershell_has_its_modules_before_it_looks_for_a_command(self):
+        # It looks on PATH first and then through every installed module, which took 25 s on
+        # Windows ARM. So a stand-in on PATH is run only when it has to look.
+        for name in ("Get-CimInstance", "ConvertTo-Json"):
+            with self.subTest(name):
+                stand_in = os.path.join(self.home, "bin", name + ".cmd")
+                with open(stand_in, "w") as f:
+                    f.write("@echo off\n")
+                self.doctor()
+                os.remove(stand_in)
+
     def test_a_server_named_doctor_still_runs(self):
         run = subprocess.run([NAP, "doctor", "--", sys.executable, "-c", "pass"], env=self.env,
                              input="", capture_output=True, text=True, timeout=60)

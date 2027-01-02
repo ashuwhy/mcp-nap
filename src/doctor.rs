@@ -133,8 +133,12 @@ fn process_table() -> Result<Table, String> {
     let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
     let shell = Path::new(&windows).join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
     let mut shell = std::process::Command::new(shell);
+    // Both modules by path, or PowerShell goes through every installed one to find the commands,
+    // which took 25 s on Windows ARM.
     shell.args(["-NoProfile", "-NonInteractive", "-Command"]).arg(
-        "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-CimInstance Win32_Process | \
+        "Import-Module $PSHOME\\Modules\\Microsoft.PowerShell.Utility\\Microsoft.PowerShell.Utility.psd1,\
+         $PSHOME\\Modules\\CimCmdlets\\CimCmdlets.psd1; \
+         [Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-CimInstance Win32_Process | \
          Select-Object ProcessId,ParentProcessId,WorkingSetSize,CommandLine,@{n='Started';\
          e={if ($_.CreationDate) {$_.CreationDate.ToFileTimeUtc()} else {0}}} | \
          ConvertTo-Json -Compress",
