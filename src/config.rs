@@ -874,13 +874,14 @@ fn wrap_project(
             }
             copy => copy.flatten(),
         };
-        if copy.as_ref().is_some_and(|copy| copy.is_up_to_date(entry) && (idle.is_none() || idle == copy.idle)) {
+        let hidden = nearer.iter().find(|config| config.servers.contains_key(name));
+        let same = |copy: &ProjectCopy| copy.is_up_to_date(entry) && (idle.is_none() || idle == copy.idle);
+        if hidden.is_none() && copy.as_ref().is_some_and(same) {
             say_left(name, "already wrapped, and its entry in .mcp.json is the same as then");
             continue;
         }
         let idle = idle.or(copy.as_ref().and_then(|copy| copy.idle));
         let mut choice = choose("wrap", &CLAUDE, &shared, std::slice::from_ref(name), idle);
-        let hidden = nearer.iter().find(|config| config.servers.contains_key(name));
         let hides = |config: &Config| format!("{} has it too, and a copy would hide that one", config.path.display());
         let why = choice.left.pop().map(|(_, why)| why).or_else(|| hidden.map(hides));
         if copy.is_some() {

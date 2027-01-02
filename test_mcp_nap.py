@@ -3347,6 +3347,24 @@ class ProjectWrap(unittest.TestCase):
         self.assertIn("left files alone: %s" % os.path.join(nearer, ".mcp.json"), said)
         self.assertEqual(list(self.local()), ["store"])
 
+    def test_a_copy_goes_when_a_nearer_file_gets_its_name_later(self):
+        nearer = os.path.join(self.repo, "app")
+        os.makedirs(nearer)
+        self.share({"files": self.FILES, "store": self.STORE})
+        self.wrap(cwd=nearer)
+        self.assertEqual(sorted(self.local()), ["files", "store"])
+        self.share({"files": {"command": "app-files"}}, nearer)
+        why = "left files alone: %s has it too" % os.path.join(nearer, ".mcp.json")
+        said = self.wrap("--dry-run", cwd=nearer)
+        self.assertIn(why, said)
+        self.assertIn("Its older copy would be removed\n", said)
+        self.assertEqual(sorted(self.local()), ["files", "store"])
+        said = self.wrap(cwd=nearer)
+        self.assertIn(why, said)
+        self.assertIn("Its older copy is removed, so the shared entry is in use\n", said)
+        self.assertIn("left store alone: already wrapped", said)
+        self.assertEqual(list(self.local()), ["store"])
+
     def test_named_servers_only(self):
         self.share({"store": self.STORE, "files": self.FILES})
         self.assertIn("wrapped: files\n", self.wrap("files", "files"))
