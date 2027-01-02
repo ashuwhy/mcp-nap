@@ -1465,8 +1465,12 @@ pub fn setup(args: Vec<String>) -> Result<(), String> {
     if !yes {
         if !terminal {
             let flag = if undo { Some("undo") } else { wanted }.map_or(String::new(), |flag| format!(" --{flag}"));
-            // An installed mcp-nap may be older than the one npx runs, and would do something else.
-            let nap = if from_npm(&own_path()) { "npx mcp-nap" } else { "mcp-nap" };
+            // With npx and uvx none may be installed yet, or an older one that would do something else.
+            let nap = match own_path() {
+                own if from_npm(&own) => "npx mcp-nap",
+                own if in_uv_cache(&own) => "uvx mcp-nap",
+                _ => "mcp-nap",
+            };
             say(&format!("Nothing changed yet. To go ahead: {nap} setup{flag} --yes"));
             return Ok(());
         }

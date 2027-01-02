@@ -1706,6 +1706,19 @@ class Setup(unittest.TestCase):
         self.assertNotIn("hunter2", shown)
         self.assertNotIn("VS Code", shown)
 
+    def test_from_uvx_it_says_to_go_ahead_with_uvx(self):
+        # Nothing is installed before the yes, so a bare mcp-nap is not found.
+        cached = os.path.join(self.home, "uv", "archive-v0", "M4Oec50", "bin", "mcp-nap" + EXE)
+        os.makedirs(os.path.dirname(cached))
+        shutil.copy(NAP, cached)
+        def plan(*args):
+            return subprocess.run([cached, "setup", *args], env=self.env, input="", check=True,
+                                  capture_output=True, text=True, timeout=60).stdout
+        self.assertIn("To go ahead: uvx mcp-nap setup --yes\n", plan())
+        self.assertIn("To go ahead: uvx mcp-nap setup --wrap-new --yes\n", plan("--wrap-new"))
+        self.setup_command("--yes")
+        self.assertIn("To go ahead: uvx mcp-nap setup --undo --yes\n", plan("--undo"))
+
     def test_yes_wraps_every_client_and_undo_puts_them_all_back(self):
         shown = self.setup_command("--yes")
         files, web = self.contents()[0]["files"], self.contents()[1]["web"]
