@@ -3288,16 +3288,19 @@ class ProjectWrap(unittest.TestCase):
         for path, text in ((os.path.join(git, "commondir"), shared),
                            (pointer, "gitdir: //" + git.lstrip("/"))):
             with self.subTest(path=path):
-                with open(path) as f:
+                # Not "w": git hides .git on Windows, which refuses that mode for a hidden file.
+                with open(path, "r+") as f:
                     before = f.read()
-                with open(path, "w") as f:
+                    f.seek(0)
+                    f.truncate()
                     f.write(text + "\n")
                 self.verbs()
                 run = self.nap("unwrap", "--project", cwd=tree)
                 self.assertEqual((run.returncode, run.stdout, self.verbs()), (1, "", []))
                 self.assertRegex(run.stderr, "^mcp-nap: .*//.* is on another computer.*\n$")
                 self.assertEqual(self.told(cwd=tree), [])
-                with open(path, "w") as f:
+                with open(path, "r+") as f:
+                    f.truncate()
                     f.write(before)
 
     @unittest.skipIf(os.name == "nt", "no mkfifo")
