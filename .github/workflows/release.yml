@@ -106,9 +106,9 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           # --init reaps what the tests orphan; without it a dead server still has a pid. bash
-          # stands in for a client in the doctor tests.
+          # stands in for a client in the doctor tests, and those of wrap --project need git.
           docker run --init --rm -v "$PWD:/repo:ro" -w /repo python:3.13-alpine sh -c \
-            'apk add -q bash && pip install -q --root-user-action=ignore --no-index --find-links dist mcp-nap && MCP_NAP=$(which mcp-nap) python -m unittest'
+            'apk add -q bash git && pip install -q --root-user-action=ignore --no-index --find-links dist mcp-nap && MCP_NAP=$(which mcp-nap) python -m unittest'
       - uses: actions/download-artifact@v8
         with:
           name: npm
