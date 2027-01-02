@@ -3304,17 +3304,22 @@ class ProjectWrap(unittest.TestCase):
                     f.write(before)
 
     @unittest.skipIf(os.name == "nt", "no mkfifo")
-    def test_without_a_copy_anywhere_the_hooks_do_not_look_into_the_repo(self):
-        git = self.in_home("git")
-        os.mkdir(git)
-        os.mkfifo(os.path.join(git, "commondir"))  # whoever reads it waits for ever
-        tree = self.in_home("tree")
-        os.mkdir(tree)
+    def test_a_pipe_in_place_of_a_git_file_holds_nobody_up(self):
+        # Whoever reads it waits for ever. git makes none, but a downloaded folder can have one.
+        self.share({"files": self.FILES})
+        self.wrap()
+        git, tree, odd = (self.in_home(name) for name in ("git", "tree", "odd"))
+        for folder in (git, tree, odd):
+            os.mkdir(folder)
+        os.mkfifo(os.path.join(git, "commondir"))
         with open(os.path.join(tree, ".git"), "w") as f:
             f.write("gitdir: %s\n" % git)
-        for command in ("wrap-new", "remind", "doctor"):
-            subprocess.run([NAP, command], env=self.env, cwd=tree, stdin=subprocess.DEVNULL,
-                           capture_output=True, check=True, timeout=10)
+        os.mkfifo(os.path.join(odd, ".git"))
+        for cwd in (tree, odd):
+            for command in ("wrap-new", "remind", "doctor"):
+                with self.subTest(cwd=os.path.basename(cwd), command=command):
+                    subprocess.run([NAP, command], env=self.env, cwd=cwd, stdin=subprocess.DEVNULL,
+                                   capture_output=True, check=True, timeout=10)
 
     def test_outside_of_git_the_folder_itself_counts(self):
         plain = os.path.join(os.path.realpath(self.home), "plain")

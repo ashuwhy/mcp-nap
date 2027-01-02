@@ -686,10 +686,12 @@ fn project() -> Result<(PathBuf, Vec<PathBuf>), String> {
 /// For the top of a worktree the top of the main checkout, or the bare repo itself. None for
 /// anything else: .git is a folder there, or in a submodule names a repo without a commondir.
 fn main_checkout(top: &Path) -> Result<Option<PathBuf>, String> {
-    let pointer = fs::read_to_string(top.join(".git")).unwrap_or_default();
+    // Both may have come with a downloaded folder, and whoever reads a pipe waits.
+    let read = |path: PathBuf| if path.is_file() { fs::read_to_string(path).ok() } else { None };
+    let pointer = read(top.join(".git")).unwrap_or_default();
     let Some(git) = pointer.strip_prefix("gitdir:") else { return Ok(None) };
     let git = pointed_to(top, git)?;
-    let Ok(common) = fs::read_to_string(git.join("commondir")) else { return Ok(None) };
+    let Some(common) = read(git.join("commondir")) else { return Ok(None) };
     let common = real(&pointed_to(&git, &common)?);
     Ok(if common.ends_with(".git") { common.parent().map(PathBuf::from) } else { Some(common) })
 }
