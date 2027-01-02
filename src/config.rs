@@ -1465,7 +1465,9 @@ pub fn setup(args: Vec<String>) -> Result<(), String> {
     if !yes {
         if !terminal {
             let flag = if undo { Some("undo") } else { wanted }.map_or(String::new(), |flag| format!(" --{flag}"));
-            say(&format!("Nothing changed yet. To go ahead: mcp-nap setup{flag} --yes"));
+            // An installed mcp-nap may be older than the one npx runs, and would do something else.
+            let nap = if from_npm(&own_path()) { "npx mcp-nap" } else { "mcp-nap" };
+            say(&format!("Nothing changed yet. To go ahead: {nap} setup{flag} --yes"));
             return Ok(());
         }
         if planned && !ask("Go ahead? Each file is backed up first.", false) {

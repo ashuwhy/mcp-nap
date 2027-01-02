@@ -1792,6 +1792,15 @@ class FromNpm(unittest.TestCase):
         self.nap("setup")
         self.assertFalse(os.path.exists(os.path.dirname(self.kept)))
 
+    def test_setup_says_to_go_ahead_with_npx(self):
+        # Another mcp-nap on the PATH may be older, and would not do what was just shown.
+        other = os.path.join(self.home, "bin", "mcp-nap" + EXE)
+        shutil.copy(NAP, other)
+        self.assertIn("To go ahead: npx mcp-nap setup --yes\n", self.nap("setup"))
+        self.assertIn("To go ahead: npx mcp-nap setup --wrap-new --yes\n", self.nap("setup", "--wrap-new"))
+        self.nap("setup", "--yes")
+        self.assertIn("To go ahead: npx mcp-nap setup --undo --yes\n", self.nap("setup", "--undo"))
+
     def test_setup_says_where_the_copy_goes_and_gives_it_to_the_hook_too(self):
         before = self.files()
         self.assertIn(self.kept, self.nap("setup"))
