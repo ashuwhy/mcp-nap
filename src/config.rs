@@ -1410,6 +1410,9 @@ pub fn setup(args: Vec<String>) -> Result<(), String> {
     let mut ready = Vec::new();
     let mut any_wrapped = false;
     let mut note = None;
+    // As it stands in a file: servers, the private ones of a project and the hook all start it so.
+    let kept = json!(text(&kept_copy())).to_string();
+    let mut copy_used = settings.as_ref().is_ok_and(|settings| settings.text.contains(&kept));
     for client in present {
         say(&format!("{}  {}", client.title, client.path().display()));
         match load(client) {
@@ -1420,6 +1423,7 @@ pub fn setup(args: Vec<String>) -> Result<(), String> {
                 let back = if client.name.is_none() { would_put_back(&mut config) } else { None };
                 let choice = choose(command, client, &config, &[], None);
                 any_wrapped |= config.servers.values().any(is_wrapped);
+                copy_used |= config.text.contains(&kept);
                 if show(&choice, undo, back.as_ref()) {
                     ready.push(client);
                 }
@@ -1441,10 +1445,11 @@ pub fn setup(args: Vec<String>) -> Result<(), String> {
         }
     }
     let copy_due = !undo && copy_is_due();
-    let newer = copy_due && kept_copy().exists();
-    if newer || copy_due && (switch || !ready.is_empty()) {
+    let replaces = kept_copy().exists();
+    let renew = copy_due && (replaces || copy_used);
+    if renew || copy_due && (switch || !ready.is_empty()) {
         say(&format!("mcp-nap  {}", kept_copy().display()));
-        say(if newer {
+        say(if replaces {
             concat!("  replaced with ", env!("CARGO_PKG_VERSION"))
         } else {
             "  a copy goes here for the configs to start, since npm may delete its own"
@@ -1457,7 +1462,7 @@ pub fn setup(args: Vec<String>) -> Result<(), String> {
     let offer = !undo && wanted.is_none() && !on.contains(&"wrap-new") && settings.is_ok()
         && CLAUDE.path().exists() && (any_wrapped || !ready.is_empty());
     let terminal = io::stdin().is_terminal();
-    let planned = switch || newer || !ready.is_empty();
+    let planned = switch || renew || !ready.is_empty();
     if !planned && !(offer && (yes || terminal)) {
         return Ok(());
     }
@@ -1493,7 +1498,7 @@ pub fn setup(args: Vec<String>) -> Result<(), String> {
         // uvx would stay running next to every server, so the config gets an installed copy.
         nap = vec![install_with_uv()?];
     }
-    if !undo {
+    if !undo && (planned || switch) {
         keep_copy()?;
     }
     if switch {

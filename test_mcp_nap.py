@@ -1843,6 +1843,32 @@ class FromNpm(unittest.TestCase):
         self.assertEqual(self.kept_version(), ours)
         self.assertNotIn(self.kept, self.nap("setup"))
 
+    def assert_setup_puts_the_copy_back(self, *flags):
+        shutil.rmtree(os.path.dirname(self.kept))
+        self.assertIn(self.kept, self.nap("setup", *flags))
+        self.assertFalse(os.path.exists(self.kept))
+        self.nap("setup", *flags, "--yes")
+        self.assertRegex(self.kept_version(), r"^mcp-nap ")
+        self.assertNotIn(self.kept, self.nap("setup", *flags))
+
+    def test_setup_puts_back_a_deleted_copy_that_the_servers_start(self):
+        self.nap("wrap")
+        self.assert_setup_puts_the_copy_back()
+
+    def test_setup_puts_back_a_deleted_copy_that_only_the_hook_starts(self):
+        self.nap("setup", "--wrap-new", "--yes")
+        self.write({})
+        self.assert_setup_puts_the_copy_back("--wrap-new")
+
+    def test_setup_keeps_no_copy_when_the_configs_start_another_mcp_nap(self):
+        other = os.path.join(self.home, "bin", "mcp-nap" + EXE)
+        shutil.copy(NAP, other)
+        subprocess.run([other, "wrap"], env=self.env, input="", capture_output=True, check=True, timeout=60)
+        self.assertEqual(self.files()["command"], other)
+        self.assertNotIn(self.kept, self.nap("setup"))
+        self.nap("setup", "--yes")
+        self.assertFalse(os.path.exists(self.kept))
+
     @unittest.skipIf(os.name == "nt", "the stand-in for another version is a shell script")
     def test_an_old_npx_leaves_a_newer_copy_alone(self):
         # 0.10 is newer than 0.9, which is not how the text sorts.
