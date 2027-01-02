@@ -8,6 +8,7 @@
 Your MCP servers sleep until you call a tool.
 
 [![PyPI](https://img.shields.io/pypi/v/mcp-nap)](https://pypi.org/project/mcp-nap/)
+[![npm](https://img.shields.io/npm/v/mcp-nap)](https://www.npmjs.com/package/mcp-nap)
 [![tests](https://github.com/ashuwhy/mcp-nap/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/ashuwhy/mcp-nap/actions/workflows/test.yml)
 [![MIT license](https://img.shields.io/pypi/l/mcp-nap)](https://github.com/ashuwhy/mcp-nap/blob/main/LICENSE)
 
@@ -23,7 +24,7 @@ It saves memory, not tokens: the model sees the same tool list either way. It's 
 uvx mcp-nap doctor
 ```
 
-It lists the server copies running right now and the memory they hold, and changes nothing. An example, with made-up numbers:
+It lists the server copies running right now and the memory they hold, and changes nothing. If you have Node and no uv, `npx mcp-nap doctor` is the same program. An example, with made-up numbers:
 
 ```text
 Claude Code  ~/.claude.json
@@ -49,7 +50,13 @@ uvx mcp-nap setup
 
 It finds your Claude Code, Cursor and VS Code servers, shows what would change and asks before it touches anything. On yes it installs mcp-nap with `uv tool install`, backs up each config and wraps every stdio server in it. Then restart the client, the exact step is under [Clients](#clients). `mcp-nap setup --undo` puts it all back.
 
-No uv? [Install it](https://docs.astral.sh/uv/getting-started/installation/), or use `pipx install mcp-nap && mcp-nap setup`.
+No uv? [Install it](https://docs.astral.sh/uv/getting-started/installation/), or use `pipx install mcp-nap && mcp-nap setup`, or npm:
+
+```bash
+npx mcp-nap setup
+```
+
+This needs Node 18 or newer. npm may delete the copy that npx runs, so `setup` keeps one in `~/.local/share/mcp-nap` and your configs start that. It doesn't put `mcp-nap` on your PATH, so type `npx mcp-nap` wherever this page says `mcp-nap`. To update, run `npx mcp-nap@latest setup`.
 
 ### Let Claude do it
 
@@ -183,7 +190,7 @@ mcp-nap is a plain stdio server, so any client that runs stdio servers can use i
 
 `--idle 0` keeps the browser on between calls. `wrap` and `setup` add it for you, here you add it yourself.
 
-The first argument names the log and the cache, so give each server its own. If the client doesn't see your shell's PATH, use the full path that `command -v mcp-nap` prints. (`wrap` already writes the full path.)
+The first argument names the log and the cache, so give each server its own. If the client doesn't see your shell's PATH, use the full path that `command -v mcp-nap` prints. (`wrap` already writes the full path.) With npx that is `~/.local/share/mcp-nap/mcp-nap`, written out in full, and the file is there once `setup` or `wrap` has wrapped a server.
 
 ## How it works
 
@@ -227,7 +234,7 @@ mcp-nap unwrap                   # Claude Code only, or --client cursor, --clien
 mcp-nap unwrap --project         # your copies for one repo, run it in there
 ```
 
-That gives every wrapped server its own command back, and `setup --undo` also takes the `SessionStart` hook out. It leaves the copies that `wrap --project` made, but it lists the folders that still have some, so you can run the last line in each. Env edits you made to a wrapped entry after `wrap` are kept. Or quit the client and copy the backup back over the config. `wrap` printed its path; it sits next to the config as `.claude.json.mcp-nap-<date>-<time>` or `mcp.json.mcp-nap-<date>-<time>`.
+That gives every wrapped server its own command back, and `setup --undo` also takes the `SessionStart` hook out. It leaves the copies that `wrap --project` made, but it lists the folders that still have some, so you can run the last line in each. If you used npx, those copies still start the program in `~/.local/share/mcp-nap` (or under `$XDG_DATA_HOME`), so `setup --undo` leaves it there, and you can delete that folder when no server uses it any more. Env edits you made to a wrapped entry after `wrap` are kept. Or quit the client and copy the backup back over the config. `wrap` printed its path; it sits next to the config as `.claude.json.mcp-nap-<date>-<time>` or `mcp.json.mcp-nap-<date>-<time>`.
 
 For Claude Code, changing a server means removing it and adding it back, so a run killed in between leaves it out of the config. mcp-nap notes which one, and the next `setup`, `wrap` or `unwrap` for Claude Code, or the next session start with the `wrap-new` hook, puts it back. The backup has it too.
 
@@ -244,6 +251,7 @@ They are left alone in every client. For Claude Code, mcp-nap edits the config t
 - On Windows, leaving Claude Code while the hook is still wrapping a new server can cut the wrap off. The server is then out of the config until the next session starts and the hook puts it back. On macOS and Linux the wrap finishes by itself.
 - `--client cursor` and `--client vscode` were run against the real apps on macOS only. Their tests pass on Linux and Windows too.
 - `wrap --project` was run against a real Claude Code 2.1.358 on macOS only so far.
+- `npx mcp-nap setup` and its `--undo` were run on macOS only so far.
 - Stdio servers only.
 - Without `--client`, `wrap` needs the `claude` CLI on PATH.
 - For Claude Code, `wrap`, `unwrap`, `setup` and `wrap-new` pass each server's entry, env values included, to `claude mcp add-json` as a command-line argument. For about a second per server, another user on the same machine can read it in `ps`.
