@@ -1301,12 +1301,16 @@ class Help(unittest.TestCase):
 # under the folder itself. get shows a server of .mcp.json with the status that
 # ~/claude-statuses.json has for it, and a local entry of that name in its place.
 FAKE_CLAUDE = r"""#!%s
-import json, os, re, subprocess, sys, unicodedata
+import json, os, re, subprocess, sys, time, unicodedata
 sys.stdout.reconfigure(encoding="utf-8")
 home = os.environ.get("CLAUDE_CONFIG_DIR") or os.environ["HOME"]
 path = os.path.join(home, ".claude.json")
-with open(os.path.join(os.environ["HOME"], "claude-calls.log"), "a") as log:
-    log.write(json.dumps(sys.argv[1:]) + "\n")
+# A file for each call: mcp-nap makes some of them at once, and on Windows two appends to one
+# file can land on the same spot.
+calls = os.path.join(os.environ["HOME"], "claude-calls")
+os.makedirs(calls, exist_ok=True)
+with open(os.path.join(calls, f"{time.time_ns()}-{os.getpid()}"), "w") as call:
+    json.dump(sys.argv[1:], call)
 args = sys.argv[1:]
 assert args[:1] == ["mcp"], args
 
@@ -1434,11 +1438,12 @@ class WrapUnwrap(unittest.TestCase):
                               capture_output=True, text=True, timeout=60)
 
     def claude_calls(self):
-        try:
-            with open(os.path.join(self.home, "claude-calls.log")) as log:
-                return [json.loads(line) for line in log]
-        except FileNotFoundError:
-            return []
+        folder = os.path.join(self.home, "claude-calls")
+        calls = []
+        for name in sorted(os.listdir(folder)) if os.path.exists(folder) else []:
+            with open(os.path.join(folder, name)) as call:
+                calls.append(json.load(call))
+        return calls
 
     def backups(self):
         return [n for n in os.listdir(self.home) if n.startswith(".claude.json.mcp-nap-")]
@@ -3215,7 +3220,7 @@ class ProjectWrap(unittest.TestCase):
     def add_local(self, name, entry):
         subprocess.run([sys.executable, self.in_home(os.path.join("bin", "claude")), "mcp", "add-json",
                         "-s", "local", name, json.dumps(entry)], env=self.env, cwd=self.repo, check=True)
-        os.remove(self.in_home("claude-calls.log"))
+        shutil.rmtree(self.in_home("claude-calls"))
 
     def wrap(self, *args, cwd=None):
         run = self.nap("wrap", "--project", *args, cwd=cwd)
@@ -3226,7 +3231,7 @@ class ProjectWrap(unittest.TestCase):
         """The calls of claude since the last look, as verb and server."""
         calls = [(call[1], call[-1] if call[1] != "add-json" else call[4]) for call in self.claude_calls()]
         if calls:
-            os.remove(self.in_home("claude-calls.log"))
+            shutil.rmtree(self.in_home("claude-calls"))
         return calls
 
     def own_words(self, entry):
