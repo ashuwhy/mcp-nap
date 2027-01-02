@@ -184,6 +184,12 @@ fn in_uv_cache(path: &Path) -> bool {
     path.components().any(|part| part.as_os_str().to_string_lossy().starts_with("archive-v"))
 }
 
+/// npx, pnpm and bunx run a copy they may delete, and with nvm even `npm install -g` is gone
+/// together with the node it was installed for.
+fn from_npm(path: &Path) -> bool {
+    path.components().any(|part| part.as_os_str() == "node_modules")
+}
+
 fn text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
@@ -205,7 +211,52 @@ fn own_command() -> Vec<String> {
     if in_uv_cache(&own) {
         return vec![on_path("uvx").map_or("uvx".into(), |uvx| text(&uvx)), "mcp-nap".into()];
     }
-    vec![text(&own)]
+    vec![text(&if from_npm(&own) { kept_copy() } else { own })]
+}
+
+/// The copy that configs start when mcp-nap came from npm.
+fn kept_copy() -> PathBuf {
+    let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|folder| folder.is_absolute());
+    let data = data.unwrap_or_else(|| home().join(".local").join("share"));
+    data.join("mcp-nap").join(format!("mcp-nap{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// Whether the kept copy is missing, broken or older than this one. npx can run an old version out
+/// of its cache, and that must not replace a newer copy.
+fn copy_is_due() -> bool {
+    let number = |version: &str| version.split('.').map(|part| part.parse().ok()).collect::<Option<Vec<u32>>>();
+    let kept = || {
+        let said = Command::new(kept_copy()).arg("--version").stdin(Stdio::null()).output().ok()?;
+        number(String::from_utf8_lossy(&said.stdout).trim().strip_prefix("mcp-nap ")?)
+    };
+    from_npm(&own_path()) && kept() < number(env!("CARGO_PKG_VERSION"))
+}
+
+fn keep_copy() -> Result<(), String> {
+    if !copy_is_due() {
+        return Ok(());
+    }
+    let (kept, id) = (kept_copy(), std::process::id());
+    let fresh = kept.with_file_name(format!("new-{id}"));
+    let done = (|| {
+        let folder = kept.parent().unwrap_or(Path::new("."));
+        private_folder(folder)?;
+        fs::copy(own_path(), &fresh)?;
+        if cfg!(windows) && kept.exists() {
+            // Windows won't replace a program that is running, but it lets it be renamed.
+            for file in fs::read_dir(folder)?.flatten() {
+                if file.file_name().to_string_lossy().starts_with("old-") {
+                    let _ = fs::remove_file(file.path());
+                }
+            }
+            fs::rename(&kept, kept.with_file_name(format!("old-{id}")))?;
+        }
+        fs::rename(&fresh, &kept)
+    })();
+    done.map_err(|err: io::Error| {
+        let _ = fs::remove_file(&fresh);
+        format!("could not copy mcp-nap to {}: {err}", kept.display())
+    })
 }
 
 fn wrap_entry(name: &str, entry: &Entry, words: &[String], idle: Option<u64>) -> Value {
@@ -387,6 +438,9 @@ pub fn rewrite(command: &str, mut args: Vec<String>) -> Result<(), String> {
         return Ok(());
     }
     let claude = if client.name.is_none() { Some(find_claude()?) } else { None };
+    if command == "wrap" {
+        keep_copy()?;
+    }
     let backup = back_up(&config.path)?;
     let mut notes = Vec::new();
     if !choice.browsers.is_empty() {
@@ -424,10 +478,16 @@ fn save(path: &Path, layout: &Layout, whole: &Entry, mode: Option<u32>) -> Resul
 }
 
 /// PATH without its relative folders. `claude` gets the keys, and a hook runs in the project
-/// folder: from a relative one it could be a program of the project's own, or run on one.
+/// folder: from a relative one it could be a program of the project's own, or run on one. npx
+/// adds the node_modules/.bin of that folder and of each one above it.
 fn absolute_path() -> OsString {
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let folders = std::env::split_paths(&path).filter(|folder| folder.is_absolute());
+    let here = std::env::current_dir().ok().filter(|_| from_npm(&own_path()));
+    let of_project = |folder: &Path| {
+        let above = here.iter().flat_map(|here| here.ancestors());
+        above.into_iter().any(|above| above.join("node_modules").join(".bin") == folder)
+    };
+    let folders = std::env::split_paths(&path).filter(|folder| folder.is_absolute() && !of_project(folder));
     std::env::join_paths(folders).unwrap_or_default()
 }
 
@@ -913,6 +973,7 @@ fn wrap_project(
         return Ok(());
     }
     let claude = find_claude()?;
+    keep_copy()?;
     let mut failed = Vec::new();
     // First, because `claude mcp get` shows a copy in place of the shared entry.
     stale.retain(|name| {
@@ -1379,6 +1440,16 @@ pub fn setup(args: Vec<String>) -> Result<(), String> {
             Ok(_) => say("  a new session says when a server was added and isn't wrapped"),
         }
     }
+    let copy_due = !undo && copy_is_due();
+    let newer = copy_due && kept_copy().exists();
+    if newer || copy_due && (switch || !ready.is_empty()) {
+        say(&format!("mcp-nap  {}", kept_copy().display()));
+        say(if newer {
+            concat!("  replaced with ", env!("CARGO_PKG_VERSION"))
+        } else {
+            "  a copy goes here for the configs to start, since npm may delete its own"
+        });
+    }
     if let Some(note) = note {
         say(&printable(&note));
     }
@@ -1386,7 +1457,7 @@ pub fn setup(args: Vec<String>) -> Result<(), String> {
     let offer = !undo && wanted.is_none() && !on.contains(&"wrap-new") && settings.is_ok()
         && CLAUDE.path().exists() && (any_wrapped || !ready.is_empty());
     let terminal = io::stdin().is_terminal();
-    let planned = switch || !ready.is_empty();
+    let planned = switch || newer || !ready.is_empty();
     if !planned && !(offer && (yes || terminal)) {
         return Ok(());
     }
@@ -1416,6 +1487,9 @@ pub fn setup(args: Vec<String>) -> Result<(), String> {
         // uvx would stay running next to every server, so the config gets an installed copy.
         nap = vec![install_with_uv()?];
     }
+    if !undo {
+        keep_copy()?;
+    }
     if switch {
         // Read again: an open session may have saved a setting since.
         Settings::load()?.set_hook(wanted, &nap[0])?;
@@ -1437,16 +1511,17 @@ pub fn setup(args: Vec<String>) -> Result<(), String> {
     if undo {
         return Ok(());
     }
-    // uvx puts its own copy on the PATH of what it runs.
+    // uvx and npx put their own copy on the PATH of what they run.
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let folders = std::env::split_paths(&path).filter(|folder| !in_uv_cache(folder));
+    let folders = std::env::split_paths(&path).filter(|folder| !in_uv_cache(folder) && !from_npm(folder));
     let path = std::env::join_paths(folders).unwrap_or_default();
     let extensions = cfg!(windows).then_some(".exe;.cmd");
     let found = find("mcp-nap", &path, extensions).is_some();
-    if !found && nap.len() == 1 {
+    let npm = from_npm(&own_path());
+    if !found && !npm && nap.len() == 1 {
         say("mcp-nap is not on your PATH yet: `uv tool update-shell` adds it for new shells.");
     }
-    let nap = if found { "mcp-nap".into() } else { nap.join(" ") };
+    let nap = if found { "mcp-nap".into() } else if npm { "npx mcp-nap".into() } else { nap.join(" ") };
     if offer && yes {
         say(&format!("Claude Code can wrap new servers by itself. To turn that on: {nap} setup --wrap-new --yes"));
     }

@@ -1,0 +1,18 @@
+{
+  "name": "mcp-nap",
+  "description": "Keeps stdio MCP servers asleep until a tool is called, so Claude Code, Cursor and VS Code stop holding idle copies.",
+  "license": "MIT",
+  "author": "Ashutosh Sharma",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ashuwhy/mcp-nap.git"
+  },
+  "homepage": "https://github.com/ashuwhy/mcp-nap#readme",
+  "bugs": "https://github.com/ashuwhy/mcp-nap/issues",
+  "keywords": ["mcp", "mcp-server", "model-context-protocol", "claude-code", "cursor", "vscode", "memory"],
+  "bin": { "mcp-nap": "mcp-nap.js" },
+  "files": ["mcp-nap.js", "bin"],
+  "os": ["darwin", "linux", "win32"],
+  "cpu": ["arm64", "x64"],
+  "engines": { "node": ">=18" }
+}
