@@ -5,6 +5,8 @@
 - New `wrap --project` makes the servers in a repo's `.mcp.json` sleep too. The file stays as it is, you get a private copy of each server you approved in Claude Code, and `unwrap --project` takes the copies out again.
 - `doctor`, `wrap-new` and `remind` say when such a copy is out of date because `.mcp.json` changed, and which command to run.
 - `setup` names the servers in the repo's `.mcp.json` that it leaves alone, and `setup --undo` lists the folders that still have copies.
+- mcp-nap is on npm too, so `npx mcp-nap setup` works without uv. npm may delete the copy that npx runs, so `setup` and `wrap` keep one in `~/.local/share/mcp-nap`, and your configs start that.
+- When `setup` run with `uvx` can't ask its question, the command it prints for going ahead is now `uvx mcp-nap setup --yes`. It was `mcp-nap setup --yes` before, which only works if mcp-nap is already installed.
 
 ## 0.5.3 - 2026-12-27
 

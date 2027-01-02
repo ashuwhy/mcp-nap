@@ -1301,12 +1301,16 @@ class Help(unittest.TestCase):
 # under the folder itself. get shows a server of .mcp.json with the status that
 # ~/claude-statuses.json has for it, and a local entry of that name in its place.
 FAKE_CLAUDE = r"""#!%s
-import json, os, re, subprocess, sys, unicodedata
+import json, os, re, subprocess, sys, time, unicodedata
 sys.stdout.reconfigure(encoding="utf-8")
 home = os.environ.get("CLAUDE_CONFIG_DIR") or os.environ["HOME"]
 path = os.path.join(home, ".claude.json")
-with open(os.path.join(os.environ["HOME"], "claude-calls.log"), "a") as log:
-    log.write(json.dumps(sys.argv[1:]) + "\n")
+# A file for each call: mcp-nap makes some of them at once, and on Windows two appends to one
+# file can land on the same spot.
+calls = os.path.join(os.environ["HOME"], "claude-calls")
+os.makedirs(calls, exist_ok=True)
+with open(os.path.join(calls, f"{time.time_ns()}-{os.getpid()}"), "w") as call:
+    json.dump(sys.argv[1:], call)
 args = sys.argv[1:]
 assert args[:1] == ["mcp"], args
 
@@ -1405,6 +1409,7 @@ def home_with_claude():
     env.pop("XDG_CACHE_HOME", None)
     env.pop("CLAUDE_CONFIG_DIR", None)
     env.pop("XDG_CONFIG_HOME", None)
+    env.pop("XDG_DATA_HOME", None)
     return tmp, env
 
 
@@ -1433,11 +1438,12 @@ class WrapUnwrap(unittest.TestCase):
                               capture_output=True, text=True, timeout=60)
 
     def claude_calls(self):
-        try:
-            with open(os.path.join(self.home, "claude-calls.log")) as log:
-                return [json.loads(line) for line in log]
-        except FileNotFoundError:
-            return []
+        folder = os.path.join(self.home, "claude-calls")
+        calls = []
+        for name in sorted(os.listdir(folder)) if os.path.exists(folder) else []:
+            with open(os.path.join(folder, name)) as call:
+                calls.append(json.load(call))
+        return calls
 
     def backups(self):
         return [n for n in os.listdir(self.home) if n.startswith(".claude.json.mcp-nap-")]
@@ -1705,6 +1711,19 @@ class Setup(unittest.TestCase):
         self.assertNotIn("hunter2", shown)
         self.assertNotIn("VS Code", shown)
 
+    def test_from_uvx_it_says_to_go_ahead_with_uvx(self):
+        # Nothing is installed before the yes, so a bare mcp-nap is not found.
+        cached = os.path.join(self.home, "uv", "archive-v0", "M4Oec50", "bin", "mcp-nap" + EXE)
+        os.makedirs(os.path.dirname(cached))
+        shutil.copy(NAP, cached)
+        def plan(*args):
+            return subprocess.run([cached, "setup", *args], env=self.env, input="", check=True,
+                                  capture_output=True, text=True, timeout=60).stdout
+        self.assertIn("To go ahead: uvx mcp-nap setup --yes\n", plan())
+        self.assertIn("To go ahead: uvx mcp-nap setup --wrap-new --yes\n", plan("--wrap-new"))
+        self.setup_command("--yes")
+        self.assertIn("To go ahead: uvx mcp-nap setup --undo --yes\n", plan("--undo"))
+
     def test_yes_wraps_every_client_and_undo_puts_them_all_back(self):
         shown = self.setup_command("--yes")
         files, web = self.contents()[0]["files"], self.contents()[1]["web"]
@@ -1730,6 +1749,200 @@ class Setup(unittest.TestCase):
         shown = self.setup_command()
         self.assertIn(".claude.json", shown)
         self.assertIn(os.path.join(".cursor", "mcp.json"), shown)
+
+
+class FromNpm(unittest.TestCase):
+    """npx runs mcp-nap out of a folder it may delete, so a config gets a copy kept elsewhere."""
+
+    def setUp(self):
+        tmp, self.env = home_with_claude()
+        self.addCleanup(tmp.cleanup)
+        self.home = os.path.realpath(tmp.name)
+        self.config = os.path.join(self.home, ".claude.json")
+        self.kept = os.path.join(self.home, ".local", "share", "mcp-nap", "mcp-nap" + EXE)
+        modules = os.path.join(self.home, ".npm", "_npx", "5f2c", "node_modules")
+        self.npx = os.path.join(modules, "mcp-nap", "bin", "here", "mcp-nap" + EXE)
+        os.makedirs(os.path.dirname(self.npx))
+        shutil.copy(NAP, self.npx)
+        # npx puts this first on the PATH of what it runs.
+        os.mkdir(os.path.join(modules, ".bin"))
+        shutil.copy(NAP, os.path.join(modules, ".bin", "mcp-nap" + EXE))
+        # An installed mcp-nap would be the one that setup's last line names.
+        rest = [folder for folder in os.environ["PATH"].split(os.pathsep)
+                if not os.path.exists(os.path.join(folder, "mcp-nap" + EXE))]
+        self.env.update(HOME=self.home, USERPROFILE=self.home, PATH=os.pathsep.join(
+            [os.path.join(modules, ".bin"), os.path.join(self.home, "bin"), *rest]))
+        self.write({"files": {"command": "npx", "args": ["-y", "@scope/files"]}})
+
+    def write(self, servers):
+        with open(self.config, "w") as f:
+            json.dump({"mcpServers": servers}, f)
+
+    def files(self):
+        with open(self.config) as f:
+            return json.load(f)["mcpServers"]["files"]
+
+    def nap(self, *args, **how):
+        run = subprocess.run([self.npx, *args], env=self.env, input="", capture_output=True,
+                             text=True, timeout=60, **how)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return run.stdout
+
+    def keep(self, version):
+        """Puts a program that only says its version where the kept copy goes."""
+        os.makedirs(os.path.dirname(self.kept), exist_ok=True)
+        with open(self.kept, "w") as f:
+            f.write("#!/bin/sh\necho mcp-nap %s\n" % version)
+        os.chmod(self.kept, 0o755)
+
+    def kept_version(self):
+        return subprocess.run([self.kept, "--version"], capture_output=True, text=True,
+                              check=True, timeout=60).stdout.strip()
+
+    def test_wrap_points_the_config_at_a_copy_that_outlives_npx(self):
+        self.nap("wrap")
+        self.assertEqual(self.files()["command"], self.kept)
+        shutil.rmtree(os.path.join(self.home, ".npm"))
+        self.assertRegex(self.kept_version(), r"^mcp-nap \d+\.\d+\.\d+$")
+
+    def test_a_dry_run_keeps_no_copy(self):
+        self.nap("wrap", "--dry-run")
+        self.nap("setup")
+        self.assertFalse(os.path.exists(os.path.dirname(self.kept)))
+
+    def test_setup_says_to_go_ahead_with_npx(self):
+        # Another mcp-nap on the PATH may be older, and would not do what was just shown.
+        other = os.path.join(self.home, "bin", "mcp-nap" + EXE)
+        shutil.copy(NAP, other)
+        self.assertIn("To go ahead: npx mcp-nap setup --yes\n", self.nap("setup"))
+        self.assertIn("To go ahead: npx mcp-nap setup --wrap-new --yes\n", self.nap("setup", "--wrap-new"))
+        self.nap("setup", "--yes")
+        self.assertIn("To go ahead: npx mcp-nap setup --undo --yes\n", self.nap("setup", "--undo"))
+
+    def test_setup_says_where_the_copy_goes_and_gives_it_to_the_hook_too(self):
+        before = self.files()
+        self.assertIn(self.kept, self.nap("setup"))
+        shown = self.nap("setup", "--wrap-new", "--yes")
+        self.assertEqual(self.files()["command"], self.kept)
+        with open(os.path.join(self.home, ".claude", "settings.json")) as f:
+            [group] = json.load(f)["hooks"]["SessionStart"]
+        self.assertEqual(group["hooks"][0]["command"], self.kept)
+        self.assertIn("npx mcp-nap setup --undo", shown)
+        self.assertNotIn("uv tool", shown)
+        self.nap("setup", "--undo", "--yes")
+        self.assertEqual(self.files(), before)
+
+    @unittest.skipIf(os.name == "nt", "the stand-in for another version is a shell script")
+    def test_setup_replaces_an_older_copy_even_with_every_server_wrapped(self):
+        self.nap("wrap")
+        ours = self.kept_version()
+        self.keep("0.0.9")
+        self.assertIn(self.kept, self.nap("setup"))
+        self.assertEqual(self.kept_version(), "mcp-nap 0.0.9")
+        self.nap("setup", "--yes")
+        self.assertEqual(self.kept_version(), ours)
+        self.assertNotIn(self.kept, self.nap("setup"))
+
+    def assert_setup_puts_the_copy_back(self, *flags):
+        shutil.rmtree(os.path.dirname(self.kept))
+        self.assertIn(self.kept, self.nap("setup", *flags))
+        self.assertFalse(os.path.exists(self.kept))
+        self.nap("setup", *flags, "--yes")
+        self.assertRegex(self.kept_version(), r"^mcp-nap ")
+        self.assertNotIn(self.kept, self.nap("setup", *flags))
+
+    def test_setup_puts_back_a_deleted_copy_that_the_servers_start(self):
+        self.nap("wrap")
+        self.assert_setup_puts_the_copy_back()
+
+    def test_setup_puts_back_a_deleted_copy_that_only_the_hook_starts(self):
+        self.nap("setup", "--wrap-new", "--yes")
+        self.write({})
+        self.assert_setup_puts_the_copy_back("--wrap-new")
+
+    def test_setup_keeps_no_copy_when_the_configs_start_another_mcp_nap(self):
+        other = os.path.join(self.home, "bin", "mcp-nap" + EXE)
+        shutil.copy(NAP, other)
+        subprocess.run([other, "wrap"], env=self.env, input="", capture_output=True, check=True, timeout=60)
+        self.assertEqual(self.files()["command"], other)
+        self.assertNotIn(self.kept, self.nap("setup"))
+        self.nap("setup", "--yes")
+        self.assertFalse(os.path.exists(self.kept))
+
+    @unittest.skipIf(os.name == "nt", "the stand-in for another version is a shell script")
+    def test_an_old_npx_leaves_a_newer_copy_alone(self):
+        # 0.10 is newer than 0.9, which is not how the text sorts.
+        self.keep("99.10.0")
+        self.nap("wrap")
+        self.assertEqual(self.kept_version(), "mcp-nap 99.10.0")
+        self.assertEqual(self.files()["command"], self.kept)
+
+    @unittest.skipUnless(os.name == "nt", "only Windows locks a program that runs")
+    def test_a_copy_in_use_can_be_replaced(self):
+        # ping stands in for an older mcp-nap: it runs for a while and has no --version.
+        os.makedirs(os.path.dirname(self.kept))
+        shutil.copy(os.path.join(os.environ["SystemRoot"], "System32", "ping.exe"), self.kept)
+        running = subprocess.Popen([self.kept, "-n", "30", "127.0.0.1"], stdout=subprocess.DEVNULL)
+        self.addCleanup(running.wait)
+        self.addCleanup(running.kill)
+        self.nap("wrap")
+        self.assertRegex(self.kept_version(), r"^mcp-nap ")
+
+    def test_a_claude_that_npx_found_in_the_project_is_not_run(self):
+        project = os.path.join(self.home, "repo")
+        planted = os.path.join(project, "node_modules", ".bin")
+        os.makedirs(planted)
+        for name in ("claude", "claude.cmd"):
+            with open(os.path.join(planted, name), "w") as f:
+                f.write("@exit 1\n" if name.endswith(".cmd") else "#!/bin/sh\nexit 1\n")
+            os.chmod(os.path.join(planted, name), 0o755)
+        self.env["PATH"] = planted + os.pathsep + self.env["PATH"]
+        self.nap("wrap", cwd=project)
+        self.assertEqual(self.files()["command"], self.kept)
+
+
+@unittest.skipUnless(shutil.which("node"), "needs node")
+class NpmLauncher(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.package = os.path.realpath(tmp.name)
+        here = os.path.dirname(os.path.abspath(__file__))
+        shutil.copy(os.path.join(here, "npm", "mcp-nap.js"), self.package)
+        which = subprocess.run(["node", "-p", "process.platform + '-' + process.arch"],
+                               capture_output=True, text=True, check=True, timeout=60)
+        self.folder = os.path.join(self.package, "bin", which.stdout.strip())
+        os.makedirs(self.folder)
+        shutil.copy(NAP, os.path.join(self.folder, "mcp-nap" + EXE))
+
+    def launch(self, *args, **how):
+        return subprocess.run(["node", os.path.join(self.package, "mcp-nap.js"), *args],
+                              capture_output=True, text=True, timeout=60, **how)
+
+    def test_it_passes_on_the_arguments_the_output_and_the_exit_code(self):
+        wrong = self.launch("wrap", "--idle", "soon")
+        self.assertEqual(wrong.returncode, 1)
+        self.assertEqual(wrong.stderr, "mcp-nap: --idle takes a number of seconds, not soon\n")
+        self.assertRegex(self.launch("--version").stdout, r"^mcp-nap \d")
+
+    def test_a_system_without_a_program_gets_told(self):
+        shutil.rmtree(self.folder)
+        run = self.launch("--version")
+        self.assertEqual(run.returncode, 1)
+        self.assertIn(os.path.basename(self.folder), run.stderr)
+        self.assertNotIn("at ", run.stderr)
+
+    @unittest.skipIf(os.name == "nt", "Windows has no exec")
+    def test_node_does_not_stay_in_memory(self):
+        if subprocess.run(["node", "-e", "process.exit(process.execve ? 0 : 1)"], timeout=60).returncode:
+            self.skipTest("this node has no execve")
+        nap = subprocess.Popen(["node", os.path.join(self.package, "mcp-nap.js"), "x", "--", "cat"],
+                               env={**os.environ, "HOME": self.package, "XDG_CACHE_HOME": self.package},
+                               stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+        self.addCleanup(nap.wait)
+        self.addCleanup(nap.stdin.close)
+        until(lambda: subprocess.run(["ps", "-o", "command=", "-p", str(nap.pid)], capture_output=True,
+                                     text=True).stdout.startswith(self.folder), "node to become mcp-nap")
 
 
 @unittest.skipIf(os.name == "nt", "no pty on Windows")
@@ -3033,7 +3246,7 @@ class ProjectWrap(unittest.TestCase):
     def add_local(self, name, entry):
         subprocess.run([sys.executable, self.in_home(os.path.join("bin", "claude")), "mcp", "add-json",
                         "-s", "local", name, json.dumps(entry)], env=self.env, cwd=self.repo, check=True)
-        os.remove(self.in_home("claude-calls.log"))
+        shutil.rmtree(self.in_home("claude-calls"))
 
     def wrap(self, *args, cwd=None):
         run = self.nap("wrap", "--project", *args, cwd=cwd)
@@ -3044,7 +3257,7 @@ class ProjectWrap(unittest.TestCase):
         """The calls of claude since the last look, as verb and server."""
         calls = [(call[1], call[-1] if call[1] != "add-json" else call[4]) for call in self.claude_calls()]
         if calls:
-            os.remove(self.in_home("claude-calls.log"))
+            shutil.rmtree(self.in_home("claude-calls"))
         return calls
 
     def own_words(self, entry):
@@ -4450,6 +4663,18 @@ class Doctor(unittest.TestCase):
         shown = self.doctor()
         self.assertEqual(shown.count("is not plain JSON"), 3)
         self.assertNotIn("sk-live", shown)
+
+    @unittest.skipUnless(os.name == "nt", "asks PowerShell on Windows only")
+    def test_powershell_has_its_modules_before_it_looks_for_a_command(self):
+        # It looks on PATH first and then through every installed module, which took 25 s on
+        # Windows ARM. So a stand-in on PATH is run only when it has to look.
+        for name in ("Get-CimInstance", "ConvertTo-Json"):
+            with self.subTest(name):
+                stand_in = os.path.join(self.home, "bin", name + ".cmd")
+                with open(stand_in, "w") as f:
+                    f.write("@echo off\n")
+                self.doctor()
+                os.remove(stand_in)
 
     def test_a_server_named_doctor_still_runs(self):
         run = subprocess.run([NAP, "doctor", "--", sys.executable, "-c", "pass"], env=self.env,
